@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <cstdint>
 #include <iostream>
 
 namespace cg = cooperative_groups;
@@ -34,12 +35,16 @@ __global__ void map_gaussian_to_intersects(
     // update the intersection info for all tiles this gaussian hits
     int32_t cur_idx = (idx == 0) ? 0 : cum_tiles_hit[idx - 1];
     // printf("point %d starting at %d\n", idx, cur_idx);
-    int64_t depth_id = (int64_t) * (int32_t *)&(depths[idx]);
+    // The native binding rejects negative/nonfinite depths. Canonicalize -0
+    // to +0; otherwise keep the exact old keys for finite nonnegative depths.
+    const uint32_t depth_bits = __float_as_uint(depths[idx]);
+    const uint32_t depth_id = depth_bits == 0x80000000u ? 0u : depth_bits;
     for (int i = tile_min.y; i < tile_max.y; ++i) {
         for (int j = tile_min.x; j < tile_max.x; ++j) {
-            // isect_id is tile ID and depth as int32
-            int64_t tile_id = i * tile_bounds.x + j; // tile within image
-            isect_ids[cur_idx] = (tile_id << 32) | depth_id; // tile | depth id
+            // Unsigned widening prevents depth sign bits contaminating tile bits.
+            const uint64_t tile_id = static_cast<uint64_t>(i) * tile_bounds.x + j;
+            isect_ids[cur_idx] = static_cast<int64_t>(
+                (tile_id << 32) | static_cast<uint64_t>(depth_id));
             gaussian_ids[cur_idx] = idx;                     // 3D gaussian id
             ++cur_idx; // handles gaussians that hit more than one tile
         }

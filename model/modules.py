@@ -1,11 +1,14 @@
 from typing import *
 from numbers import Number
+from dataclasses import dataclass
+import math
 import importlib
 import itertools
 import functools
 from pathlib import Path
 
 import torch
+from torch import Tensor
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -409,4 +412,87 @@ class PatchEmbedding(nn.Module):
         centers = torch.stack([cx, cy], dim=0).unsqueeze(0).expand(B, -1, -1, -1)  # [B, 2, pH, pW]
 
         return patches, centers, (patched_h, patched_w)
-        
+
+
+class WindowAttention(nn.Module):
+    """Residual SDPA in non-overlapping windows of patch tokens, with masked padding."""
+
+    def __init__(self, dim: int, window: int = 4, heads: int = 4):
+        super().__init__()
+        if min(dim, window, heads) < 1 or dim % heads:
+            raise ValueError("positive window/heads/dim required, with dim divisible by heads")
+        self.window, self.heads, self.dim = window, heads, dim
+        self.norm = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, 3 * dim)
+        self.proj = nn.Linear(dim, dim)
+        with torch.no_grad():
+            self.proj.weight.mul_(0.1)
+            self.proj.bias.zero_()
+
+    def _windows(self, x: Tensor) -> Tensor:
+        b, h, w, c = x.shape
+        k = self.window
+        return x.reshape(b, h // k, k, w // k, k, c).permute(0, 1, 3, 2, 4, 5).reshape(-1, k * k, c)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.ndim != 4 or x.shape[-1] != self.dim or min(x.shape[:3]) < 1:
+            raise ValueError("expected nonempty [B, pH, pW, C] tokens")
+        b, h, w, c = x.shape
+        k = self.window
+        dh, dw = (-h) % k, (-w) % k
+        hp, wp = h + dh, w + dw
+        padded = F.pad(self.norm(x), (0, 0, 0, dw, 0, dh)) if dh or dw else self.norm(x)
+        windows = self._windows(padded)
+        nw, tokens, _ = windows.shape
+        q, key, v = self.qkv(windows).reshape(nw, tokens, 3, self.heads, c // self.heads).permute(2, 0, 3, 1, 4).unbind(0)
+        mask = None
+        if dh or dw:
+            valid = ((torch.arange(hp, device=x.device)[:, None] < h)
+                     & (torch.arange(wp, device=x.device)[None, :] < w))
+            valid = self._windows(valid[None, ..., None]).squeeze(-1)
+            mask = valid.repeat(b, 1)[:, None, None, :]  # True = visible key in SDPA
+        z = F.scaled_dot_product_attention(q, key, v, attn_mask=mask)
+        z = self.proj(z.transpose(1, 2).reshape(nw, tokens, c))
+        z = z.reshape(b, hp // k, wp // k, k, k, c).permute(0, 1, 3, 2, 4, 5).reshape(b, hp, wp, c)
+        return x + z[:, :h, :w]
+
+
+@dataclass(frozen=True)
+class PatchPrediction:
+    offset_xy: Tensor  # [B, pH, pW, 2], tanh normalized, not detached
+    logits: Tensor     # [B, pH, pW], FP32
+    attributes: Tensor  # [B, pH, pW, 6], raw scale/rotation/RGB
+    centers: Tensor    # [B, pH, pW, 2], anchor centers in original pixels
+
+
+class PatchConfidenceRouter(nn.Module):
+    def __init__(self, dim: int, window: int = 4, heads: int = 4, initial_confidence: float = 0.90):
+        super().__init__()
+        if not 0 < initial_confidence < 1:
+            raise ValueError("initial_confidence must be in (0, 1)")
+        self.initial_confidence = float(initial_confidence)  # configuration, not checkpoint state
+        self.attention = WindowAttention(dim, window, heads)
+        self.position_confidence = nn.Linear(dim, 3)
+        self.attributes = nn.Linear(dim + 2, 6)
+        with torch.no_grad():
+            # Preserve the baseline draw and the subsequent global RNG sequence.
+            self.position_confidence.weight[2].normal_(std=0.01)
+        self.reset_confidence()
+
+    @torch.no_grad()
+    def reset_confidence(self) -> None:
+        """Reset only the confidence row in place; leave XY and all other state intact."""
+        self.position_confidence.weight[2].zero_()
+        self.position_confidence.bias[2].fill_(
+            math.log(self.initial_confidence / (1 - self.initial_confidence))
+        )
+
+    def forward(self, features: Tensor, centers: Tensor) -> PatchPrediction:
+        if centers.shape != features.shape[:-1] + (2,):
+            raise ValueError("patch anchors must match the feature grid")
+        context = self.attention(features)
+        routing = self.position_confidence(context).float()  # [B, pH, pW, 3]
+        offset_xy = routing[..., :2].tanh()
+        logits = routing[..., 2]
+        attributes = self.attributes(torch.cat((context, offset_xy.to(context.dtype)), dim=-1))
+        return PatchPrediction(offset_xy, logits, attributes, centers)

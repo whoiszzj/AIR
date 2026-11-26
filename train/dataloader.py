@@ -2,6 +2,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import os
 import random
 import math
+import json
+import hashlib
+from pathlib import Path
 
 import numpy as np
 import cv2
@@ -76,6 +79,17 @@ class ValidImageDataset(Dataset):
     def __init__(self, data_config: Dict[str, Any]):
         super().__init__()
         self.data_config = data_config
+        if data_config.get("manifest"):
+            manifest = json.loads(Path(data_config["manifest"]).read_text())
+            payload = {key: value for key, value in manifest.items() if key != "sha256"}
+            digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                                               separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+            if manifest.get("schema_version") != 1 or manifest.get("sha256") != digest:
+                raise ValueError("Validation manifest schema/SHA256 mismatch")
+            self.items = manifest["items"]
+            if len(self.items) != int(data_config["max_valid_num"]):
+                raise ValueError("Validation manifest image count mismatch")
+            return
         self.accept_image_format = data_config.get('accept_image_format', None)
         self.area_range = data_config.get('area_range', [160000, 640000])
         self.aspect_ratio_range = data_config.get('aspect_ratio_range', [0.5, 2.0])
@@ -120,7 +134,7 @@ class ValidImageDataset(Dataset):
             'image': img,
             'dataset': it['dataset'],
             'file_path': it['file_path'],
-            'label_type': it['label_type'],
+            'label_type': it.get('label_type', 'unknown'),
             'width': it['width'],
             'height': it['height']
         }
@@ -280,7 +294,98 @@ class RankZeroOnlySampler(Sampler[int]):
         return len(self.dataset) if self.rank == 0 else 0
 
 
-def build_train_dataloader(data_config: Dict[str, Any], batch_size_forward: int) -> DataLoader:
+class IsolatedTrainCollate:
+    """Original collate unchanged; isolate its global RNG only with num_workers=0.
+
+    Worker processes retain the original seed_worker + TrainCollate behavior,
+    including their historical repeated torch.initial_seed-based augmentations.
+    """
+    def __init__(self, original):
+        self.original = original
+        self.seed = 0
+        self.python_state = random.Random(0).getstate()
+
+    def reset(self, seed):
+        self.seed = int(seed) % (2**32)
+        self.python_state = random.Random(self.seed).getstate()
+
+    def __call__(self, items):
+        import torch
+        if torch.utils.data.get_worker_info() is not None:
+            return self.original(items)
+        py_state, cpu_state = random.getstate(), torch.get_rng_state()
+        try:
+            random.setstate(self.python_state)
+            torch.random.default_generator.manual_seed(self.seed)
+            result = self.original(items)
+            self.python_state = random.getstate()
+            return result
+        finally:
+            random.setstate(py_state)
+            torch.set_rng_state(cpu_state)
+
+
+class EpochSampler(Sampler):
+    def __init__(self, dataset, owner, training):
+        self.dataset, self.owner, self.training = dataset, owner, training
+        self.epoch = 0
+
+    def distributed(self):
+        trainer = getattr(self.owner, "_trainer", None)
+        world = int(trainer.world_size) if trainer is not None else 1
+        rank = int(trainer.global_rank) if trainer is not None else 0
+        if not self.training and len(self.dataset) % world:
+            raise ValueError("Validation must shard without padded or missing images")
+        return world, rank
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        world, _ = self.distributed()
+        return (len(self.dataset) + world - 1) // world
+
+    def __iter__(self):
+        world, rank = self.distributed()
+        sampler = DistributedSampler(self.dataset, num_replicas=world, rank=rank,
+                                     shuffle=self.training, seed=self.owner.seed_value, drop_last=False)
+        sampler.set_epoch(self.epoch)
+        return iter(sampler)
+
+
+class EpochDataLoader(DataLoader):
+    def __init__(self, dataset, *, owner, training, **kwargs):
+        self.owner, self.training_loader = owner, training
+        super().__init__(dataset, sampler=EpochSampler(dataset, owner, training),
+                         generator=torch.Generator(), **kwargs)
+
+    def __iter__(self):
+        epoch = self.owner.data_epoch()
+        _, rank = self.sampler.distributed()
+        seed = (self.owner.seed_value + epoch * 1_000_003 + rank * 10_007
+                + (0 if self.training_loader else 17_171)) % (2**63 - 1)
+        self.generator.manual_seed(seed)
+        self.sampler.set_epoch(epoch)
+        if self.training_loader:
+            self.collate_fn.reset(seed)
+        return super().__iter__()
+
+
+def reset_train_iterator(trainer):
+    fit_loop = trainer.fit_loop
+    combined = getattr(fit_loop, "_combined_loader", None)
+    if (combined is None or getattr(combined, "_iterator", None) is None
+            or trainer.current_epoch == 0 or getattr(fit_loop, "is_resuming", False)
+            or getattr(fit_loop.epoch_loop, "restarting", False)):
+        return
+    workers = tuple(worker for iterator in getattr(combined._iterator, "iterators", ())
+                    for worker in getattr(iterator, "_workers", ()))
+    combined.reset()
+    for worker in workers:
+        worker.join()
+
+
+def build_train_dataloader(data_config: Dict[str, Any], batch_size_forward: int, owner=None) -> DataLoader:
     # Build a standard training DataLoader with weighted sampling and batch-level size policy.
     ds = TrainImageDataset(data_config)
 
@@ -294,19 +399,24 @@ def build_train_dataloader(data_config: Dict[str, Any], batch_size_forward: int)
         pin_memory=True,
         drop_last=True,
         worker_init_fn=seed_worker,
-        persistent_workers=(num_workers > 0),
+        persistent_workers=False,
     )
     if num_workers > 0:
         _loader_kwargs["prefetch_factor"] = 2
-    loader = DataLoader(ds, **_loader_kwargs)
+    if owner is not None:
+        _loader_kwargs.pop("shuffle", None)
+        _loader_kwargs["collate_fn"] = IsolatedTrainCollate(collate_fn)
+        loader = EpochDataLoader(ds, owner=owner, training=True, **_loader_kwargs)
+    else:
+        loader = DataLoader(ds, **_loader_kwargs)
     return loader
 
 
-def build_valid_dataloader(data_config: Dict[str, Any], batch_size_forward: int) -> DataLoader:
+def build_valid_dataloader(data_config: Dict[str, Any], batch_size_forward: int, owner=None) -> DataLoader:
     # Build a validation DataLoader that can be sharded across DDP ranks.
     ds = ValidImageDataset(data_config)
 
-    num_workers = int(data_config.get('num_workers', 4))
+    num_workers = int(data_config.get('num_workers', 0))
     collate_fn = make_valid_collate_fn(data_config)
 
     sampler = None
@@ -328,13 +438,18 @@ def build_valid_dataloader(data_config: Dict[str, Any], batch_size_forward: int)
         sampler=sampler,
         collate_fn=collate_fn,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=False,
         drop_last=False,
         worker_init_fn=seed_worker,
-        persistent_workers=(num_workers > 0),
+        persistent_workers=False,
     )
     if num_workers > 0:
         _loader_kwargs["prefetch_factor"] = 2
 
-    loader = DataLoader(ds, **_loader_kwargs)
+    if owner is not None:
+        _loader_kwargs.pop("shuffle", None)
+        _loader_kwargs.pop("sampler", None)
+        loader = EpochDataLoader(ds, owner=owner, training=False, **_loader_kwargs)
+    else:
+        loader = DataLoader(ds, **_loader_kwargs)
     return loader

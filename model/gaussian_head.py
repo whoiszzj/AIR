@@ -4,7 +4,7 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from .modules import ConvNeXtUnet, DINOv3Encoder, ConvStack, PatchEmbedding
+from .modules import ConvNeXtUnet, DINOv3Encoder, ConvStack, PatchEmbedding, PatchConfidenceRouter
 from .utils import normalized_view_plane_uv
 
 
@@ -99,6 +99,21 @@ class GaussianHeadViT(nn.Module):
         # Convert features to gaussian parameters.
         gaussians = self.gaussian_linear(patched_feats)  # [B, L, 8]
         return gaussians, patched_centers, cls_token
+
+
+class ConfidenceGaussianHead(GaussianHeadViT):
+    def __init__(self, gaussian_head_config: dict, **router_config):
+        super().__init__(**gaussian_head_config)
+        del self.gaussian_linear
+        self.router = PatchConfidenceRouter(self.feat_dim, **router_config)
+
+    def forward(self, residual: torch.Tensor):
+        if min(residual.shape[-2:]) < 16:
+            raise ValueError("DINOv3 needs H/W >= 16")
+        features, _ = self.get_feat(residual)
+        patches, centers, _ = self.patch_embedding(features)
+        grid = self.feat_layer_norm(patches.permute(0, 2, 3, 1).contiguous())
+        return self.router(grid, centers.permute(0, 2, 3, 1))
 
 
 class GaussianHeadConv(nn.Module):

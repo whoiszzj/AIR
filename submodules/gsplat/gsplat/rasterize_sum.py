@@ -9,6 +9,7 @@ from torch.autograd import Function
 
 import gsplat.cuda as _C
 from .utils import bin_and_sort_gaussians, compute_cumulative_intersects
+from ._validation import validate_raster
 
 
 def rasterize_gaussians_sum(
@@ -29,6 +30,9 @@ def rasterize_gaussians_sum(
     """Rasterizes 2D gaussians by sorting and binning gaussian intersections for each tile and returns an N-dimensional output using alpha-compositing.
 
     Note:
+        Supports N > 0, RGB FP32 CUDA tensors on one device, opacity (N, 1),
+        and BLOCK_H=BLOCK_W=16 only. uint8 colors are converted to FP32.
+        Depths must be finite and nonnegative; native key packing treats -0 as +0.
         This function is differentiable w.r.t the xys, conics, colors, and opacity inputs.
 
     Args:
@@ -50,24 +54,19 @@ def rasterize_gaussians_sum(
         - **out_img** (Tensor): N-dimensional rendered output image.
         - **out_alpha** (Optional[Tensor]): Alpha channel of the rendered output image.
     """
+    if not isinstance(colors, Tensor):
+        raise TypeError("colors must be a torch.Tensor")
     if colors.dtype == torch.uint8:
         # make sure colors are float [0,1]
         colors = colors.float() / 255
 
-    if background is not None:
-        assert (
-            background.shape[0] == colors.shape[-1]
-        ), f"incorrect shape of background color tensor, expected shape {colors.shape[-1]}"
-    else:
-        background = torch.ones(
+    validate_raster(xys, depths, radii, conics, num_tiles_hit, colors, opacity,
+                    img_height, img_width, BLOCK_H, BLOCK_W, background)
+
+    if background is None:
+        background = torch.zeros(
             colors.shape[-1], dtype=torch.float32, device=colors.device
         )
-
-    if xys.ndimension() != 2 or xys.size(1) != 2:
-        raise ValueError("xys must have dimensions (N, 2)")
-
-    if colors.ndimension() != 2:
-        raise ValueError("colors must have dimensions (N, D)")
 
     return _RasterizeGaussiansSum.apply(
         xys.contiguous(),
@@ -106,6 +105,8 @@ class _RasterizeGaussiansSum(Function):
         background: Optional[Float[Tensor, "channels"]] = None,
         return_alpha: Optional[bool] = False,
     ) -> Tensor:
+        validate_raster(xys, depths, radii, conics, num_tiles_hit, colors, opacity,
+                        img_height, img_width, BLOCK_H, BLOCK_W, background)
         num_points = xys.size(0)
         BLOCK_X, BLOCK_Y = BLOCK_W, BLOCK_H
         tile_bounds = (

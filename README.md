@@ -10,20 +10,20 @@ AIR addresses image reconstruction with 2D Gaussian splatting. It predicts a com
 The main contributions are:
 
 - A self-supervised feed-forward framework for amortized 2D Gaussian image reconstruction.
-- A stage-wise residual prediction design with Stage Control, which adds Gaussians only to under-reconstructed regions.
-- A Predict-Optimize-Distill training strategy that stabilizes Gaussian prediction, followed by finetuning and image-adaptive quantization for compact storage.
+- Progressive residual prediction with learned confidence and local window attention.
+- The single `confidence_v1` training recipe: live confidence-weighted RGB, a same-geometry unweighted RGB auxiliary loss, and a count penalty.
 
 For a complete understanding of the method, please refer to our paper: **AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting**. [TODO: add paper/arXiv link]
 
 ## Overview
 
-The pipeline progressively reconstructs an image from an empty canvas. At each stage, AIR predicts Gaussian increments from the current residual, uses Stage Control to keep only necessary primitives, and accumulates the activated Gaussians into the final representation.
+The pipeline progressively reconstructs an image from an empty canvas. At each stage, AIR predicts Gaussian increments from the current residual, predicts confidence-weighted primitives, and accumulates the activated Gaussians into the final representation.
 
 <div align="center">
   <img src="./assets/pipeline.png" alt="AIR pipeline" />
 </div>
 <sub>
-<strong>Overview of AIR.</strong> Overview of AIR. AIR amortizes the iterative optimization of GaussianImage through self-supervised stage-wise residual prediction. At each stage, the network predicts Gaussian increments from the current reconstruction residual, while an explicit stage-control mechanism activates additional primitives only in under-reconstructed regions. During POD pretraining, a short-horizon optimizer refines a detached copy of each predicted increment and distills the refined increment back as Gaussian-space supervision. After POD stabilizes the predictor, cross-stage rendering finetuning supervises the accumulated reconstructions directly, promoting stage coordination for the final output.
+<strong>Overview of AIR.</strong> Each head consumes the live residual of the confidence-weighted cumulative render. Training keeps all candidate rows; inference can physically prune candidates by confidence. The unweighted RGB auxiliary render reuses the same predictions and geometry.
 </sub>
 
 ## Quick Start
@@ -38,7 +38,7 @@ The pipeline progressively reconstructs an image from an empty canvas. At each s
 ├── test                    # Inference, metrics, visualization, and I/O helpers
 ├── submodules              # Local dependencies: gsplat and fused-ssim
 ├── train.sh                # Example training command
-├── run_slurm.sh            # SLURM multi-node DDP training template
+├── train_slurm.sh            # SLURM multi-node DDP training template
 ├── infer.sh                # Example inference command
 └── requirements.txt        # Python dependencies
 ```
@@ -69,19 +69,10 @@ Prepare your image dataset and checkpoints:
 └── 0844x2.png
 
 ./checkpoints
-├── dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth  # from offical
-├── pod.pt
-├── ps_5.pt
-├── ps_6.pt
-├── ps_7.pt
-└── ps_14.pt
+└── dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth
 ```
 
-Download the pretrained checkpoints from the `checkpoints` subdirectory in [Google Drive](https://drive.google.com/drive/folders/1ALBA2Mw9UchimlPNgA-m_FjT4-U364Cb?usp=sharing) and place the downloaded `.pt` files under `checkpoints/`, or run:
-
-```bash
-python download_checkpoints.py
-```
+The current model uses native `confidence_v1` checkpoints produced by this training entrypoint. Older reconstruction checkpoints have a different head layout and are not silently partially loaded. Keep the verified gsplat package installed in the active environment; production training checks its build identity and source inventory without running GPU prechecks.
 
 ## Run a Simple Demo
 
@@ -94,7 +85,7 @@ bash infer.sh
 The default inference script expects:
 
 ```bash
-CHECKPOINT=checkpoints/ps_7.pt
+CHECKPOINT=workspace/confidence_v1/checkpoints/step_00120000.ckpt
 IMAGE=data/0844x2.png
 OUTPUT=output
 ```
@@ -103,7 +94,7 @@ You can also call the Python entrypoint directly:
 
 ```bash
 python test/infer.py \
-  --checkpoint checkpoints/ps_7.pt \
+  --checkpoint workspace/confidence_v1/checkpoints/step_00120000.ckpt \
   --image data/0844x2.png \
   --output output
 ```
@@ -126,13 +117,7 @@ The output structure for a single image is:
     └── position_density.npy
 ```
 
-If quantization is enabled in the checkpoint, the output may also include:
-
-```bash
-render_quant.jpg
-```
-
-The `info.json` file records metrics such as PSNR, MS-SSIM, LPIPS when available, Gaussian counts, timing, and quantization statistics when applicable.
+The `info.json` file records reconstruction metrics, Gaussian counts and timings. `confidence_v1` does not enable quantization.
 Note that the inference script runs the same image 10 times for timing. For practical use, you can comment out that timing block to improve per-image processing speed. You can also disable unnecessary visualization outputs.
 
 ## Test on Your Own Dataset
@@ -150,7 +135,7 @@ Note that the inference script runs the same image 10 times for timing. For prac
 
 ```bash
 python test/infer.py \
-  --checkpoint checkpoints/ps_7.pt \
+  --checkpoint workspace/confidence_v1/checkpoints/step_00120000.ckpt \
   --image data/my_images \
   --output output
 ```
@@ -173,16 +158,7 @@ python test/infer.py \
 
 ### Configuration
 
-Training uses JSON config files under `configs/`:
-
-```bash
-./configs
-├── 0_pod_config.json
-├── 1_finetune_config.json
-├── 2_finetune_quantize_config.json
-├── 3_div2k_refine_config.json
-└── 4_patch_size_finetune_config.json
-```
+The production configuration is `configs/train_config.json`.
 
 Before training, update dataset paths in the selected config file:
 
@@ -219,45 +195,24 @@ Run the provided training script:
 bash train.sh
 ```
 
-The script currently launches a short POD training/debug run:
+The default recipe uses four progressive heads, confidence initialized to 0.9 and reset to 0.9 after each full-head clone, count weight 0.005 (head age 2k→8k), and unweighted RGB auxiliary weight 0.25 (head age 0→2k). There is no binary penalty or teacher optimization. Heads activate after the 30k/50k/70k validations, immediately before the next update. AdamW and the epoch-based SequentialLR are unchanged. Defaults are FP32, batch 5 per GPU, no accumulation, seed 114514, and 12×10,000 updates.
 
 ```bash
 python train/train_airnet_pl.py \
-  --config configs/0_pod_config.json \
-  --workspace workspace/debug \
-  --batch_size_forward 5 \    # Batch size per GPU
-  --gradient_accumulation_steps 1 \
-  --enable_gradient_checkpointing True \
+  --config configs/train_config.json \
+  --workspace workspace/confidence_v1 \
+  --batch_size_forward 5 \
   --enable_mixed_precision False \
-  --pod True \
-  --max_epochs 12 \   # Number of epochs
-  --num_iterations 10000 \  # Maximum iterations per epoch; if the number of training samples is smaller, use the size of the training set
-  --log_every 20 \ # Log to TensorBoard every N steps
-  --vis_every 2000 \  # Run visualization every N iterations; images are selected from the val set
-  --num_vis_images 32 \ # Number of images per visualization
-  --enable_tensorboard True \
-  --seed 0
+  --max_epochs 12 --num_iterations 10000 --seed 114514
 ```
 
-After POD pretraining, launch the finetuning stage with `configs/1_finetune_config.json`. The `--checkpoint` argument should point to the checkpoint produced by the previous POD stage:
+Resume in the same workspace by adding:
 
 ```bash
-python train/train_airnet_pl.py \
-  --config configs/1_finetune_config.json \
-  --workspace workspace/finetune \
-  --checkpoint workspace/pod/checkpoint/latest.pt \
-  --batch_size_forward 2 \
-  --gradient_accumulation_steps 1 \
-  --enable_gradient_checkpointing True \
-  --enable_mixed_precision True \
-  --pod False \
-  --max_epochs 30 \
-  --num_iterations 10000 \
-  --log_every 20 \
-  --vis_every 2000 \
-  --num_vis_images 32 \
-  --seed 0
+--checkpoint workspace/confidence_v1/checkpoints/step_00010000.ckpt
 ```
+
+This restores the complete model, AdamW, scheduler, loops and per-rank RNG. The checkpoint `.sha256` file, model version, training recipe, data identities, sources and installed native library are checked; legacy weights-only files are not treated as resumable training state.
 
 For multi-node training on a SLURM cluster, we also provide `train_slurm.sh` as a DDP launch template:
 
@@ -272,36 +227,28 @@ Before submitting the job, update the `TODO` fields in `train_slurm.sh`, includi
 Training outputs are saved under the selected workspace:
 
 ```bash
-./workspace/debug
+./workspace/confidence_v1
 ├── config.json
-├── checkpoint
-│   ├── latest.pt
-│   ├── 00000000.pt
-│   ├── 00000000_optimizer.pt
+├── validation_manifest.json
+├── checkpoints
+│   ├── step_00010000.ckpt
+│   ├── step_00010000.ckpt.sha256
 │   └── ...
 └── tensorboard_logs
-    └── ...
 ```
 
 Launch TensorBoard with:
 
 ```bash
-tensorboard --logdir workspace/debug/tensorboard_logs
+tensorboard --logdir workspace/confidence_v1/tensorboard_logs
 ```
 
 ## Train Your Own Checkpoints
 
-A typical workflow is:
-
-1. Prepare ImageNet-style or large-scale natural image training data for POD pretraining.
-2. Prepare DIV2K or another high-resolution target dataset for refinement.
-3. Edit the dataset paths in `configs/*.json`.
-4. Start from `configs/0_pod_config.json` with `--pod True`.
-5. Fine-tune with `configs/1_finetune_config.json`.
-6. Enable quantization-aware training with `configs/2_finetune_quantize_config.json` if compact storage is required.
-7. Adapt patch size with `configs/4_patch_size_finetune_config.json` when a different Gaussian density or bitrate operating point is needed.
-8. Refine on the target dataset with `configs/3_div2k_refine_config.json`.
-9. Use the generated checkpoint with `test/infer.py`.
+1. Set training and validation dataset paths in `configs/train_config.json`.
+2. Place the original pretrained DINOv3 encoder weights under `checkpoints/`.
+3. Run `train.sh` or customize the SLURM template; no preliminary training stage is needed.
+4. Use a native `confidence_v1` checkpoint with `test/infer.py`.
 
 ## Acknowledgments
 

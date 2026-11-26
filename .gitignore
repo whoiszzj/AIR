@@ -396,7 +396,8 @@ FodyWeavers.xsd
 # Python
 *.egg-info/
 /build
-
+/data
+/experiments
 /download
 /extract
 /debug

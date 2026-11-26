@@ -6,6 +6,7 @@
 #SBATCH --job-name=TODO_air_train
 #SBATCH --partition=TODO_gpu_partition
 #SBATCH --nodes=2
+#SBATCH --no-requeue
 #SBATCH --ntasks-per-node=2
 #SBATCH --gres=gpu:2
 #SBATCH --cpus-per-task=8
@@ -22,21 +23,18 @@ CONDA_SH="${CONDA_SH:-/TODO/path/to/anaconda3/etc/profile.d/conda.sh}"
 # Default conda env set as AIR
 CONDA_ENV="${CONDA_ENV:-AIR}"
 
-CONFIG="${CONFIG:-configs/3_div2k_refine_config.json}"
-WORKSPACE="${WORKSPACE:-workspace/debug}"
-# Optional. Set this to resume/inherit from a previous checkpoint.
-# Leave empty to train from scratch. Compatible parameters will be loaded
-# even if the network has been slightly modified.
+CONFIG="${CONFIG:-configs/train_config.json}"
+WORKSPACE="${WORKSPACE:-workspace/confidence_v1}"
+# Optional full confidence_v1 .ckpt from this workspace; omit for fresh training.
 CHECKPOINT="${CHECKPOINT:-}"
 
-MAX_EPOCHS="${MAX_EPOCHS:-30}"
+MAX_EPOCHS="${MAX_EPOCHS:-12}"
 NUM_ITERATIONS="${NUM_ITERATIONS:-10000}"
 BATCH_SIZE_FORWARD="${BATCH_SIZE_FORWARD:-5}"
 VIS_EVERY="${VIS_EVERY:-2000}"
 DEVICES_PER_NODE="${DEVICES_PER_NODE:-2}"
 
 ENABLE_MIXED_PRECISION="${ENABLE_MIXED_PRECISION:-False}"
-POD="${POD:-False}"
 
 export PROJECT_DIR
 export CONDA_SH
@@ -50,7 +48,6 @@ export BATCH_SIZE_FORWARD
 export VIS_EVERY
 export DEVICES_PER_NODE
 export ENABLE_MIXED_PRECISION
-export POD
 
 # -------------------------
 # Environment setup
@@ -106,7 +103,6 @@ srun --kill-on-bad-exit=1 bash -lc '
     --max_epochs "${MAX_EPOCHS}"
     --num_iterations "${NUM_ITERATIONS}"
     --batch_size_forward "${BATCH_SIZE_FORWARD}"
-    --pod "${POD}"
     --enable_mixed_precision "${ENABLE_MIXED_PRECISION}"
     --vis_every "${VIS_EVERY}"
     --num_nodes "${SLURM_NNODES:-2}"

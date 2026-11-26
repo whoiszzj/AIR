@@ -195,6 +195,6 @@ def compute_psnr(pred, target):
     target = target.detach().clamp(0, 1).float()
     # Compute per-image MSE over all dimensions except batch
     mse = torch.mean((pred - target) ** 2, dim=tuple(range(1, pred.dim())))
-    psnr = 10 * torch.log10(1.0 / mse)
+    psnr = 10 * torch.log10(1.0 / mse.clamp_min(1e-12))
     return psnr
 

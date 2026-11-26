@@ -56,26 +56,25 @@ class CompactTQDMProgressBar(TQDMProgressBar):
 
     # Purpose: Filter, format and compact metrics into a single short string.
     def get_metrics(self, trainer, pl_module):
-        m = super().get_metrics(trainer, pl_module)
-        m.pop("v_num", None)  # hide version
-        # keep only selected numeric metrics
-        kept = []
-        keep_keys = self.keep_keys
-        for k, v in m.items():
-            if k in keep_keys and isinstance(v, (int, float)):
-                # strip prefix/suffix for readability, but avoid mutating the original metrics dict
-                if "psnr" in k:
-                    k = k.replace("psnr", "P")
-                kept.append((k.split("/")[-1].replace("_step", ""), self._format_value(k, v)))
-        # build one compact string, e.g. "loss=1.23 psnr_0=16.81 psnr_0_pseudo=16.89"
-        parts = []
-        # Sort metrics by key before outputting
-        for k, v in sorted(kept, key=lambda item: item[0]):
-            parts.append(f"{k}:{v}")
-        line = " ".join(parts)
-        if len(line) > self.max_len:
-            line = line[: self.max_len - 1] + "…"
-        return {"train": line}  # only one concise field
+        raw = super().get_metrics(trainer, pl_module)
+        def value(name):
+            return raw.get(name + "_step", raw.get(name))
+        def short(number):
+            if number is None:
+                return "-"
+            number = float(number)
+            text = f"{number:.4f}"
+            if len(text) > 8 or 0 < abs(number) < 0.0001:
+                text = f"{number:.2e}"
+                if len(text) > 8:
+                    text = f"{number:.1e}"
+            return text
+        result = {"loss": "/".join(short(value(name)) for name in ("loss/total", "loss/aux", "loss/count"))}
+        for index in range(pl_module.cur_stage + 1):
+            psnr = value(f"train/psnr_{index}")
+            if psnr is not None:
+                result[f"s{index + 1}"] = f"{float(psnr):.2f}/{short(value(f'train/conf_mean_{index}'))}"
+        return result
 
     # Optional: fix width so tqdm does not wrap when the terminal width changes.
     def init_train_tqdm(self):
@@ -97,6 +96,10 @@ class CompactTQDMProgressBar(TQDMProgressBar):
         if not self._is_rank0(trainer):
             return  # Skip non-rank-0 processes.
         return super().on_train_batch_end(trainer, pl_module, *args, **kwargs)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        # Rank zero must not lazily reduce epoch metrics before all-rank checkpoint RNG gathering.
+        return None
 
     def on_validation_batch_end(self, trainer, pl_module, *args, **kwargs):
         if not self._is_rank0(trainer):

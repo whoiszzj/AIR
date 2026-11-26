@@ -3,7 +3,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Variable
 import numpy as np
-from math import exp
+from math import exp, isfinite
+from dataclasses import dataclass
+from bisect import bisect_right
 
 
 class SSIM(torch.nn.Module):
@@ -79,4 +81,74 @@ class RGBLoss(nn.Module):
 
         loss = self.lambda_val * mse_loss + (1 - self.lambda_val) * ssim_loss
         return loss # [B]
+
+
+STAGE_STARTS = (0, 30_000, 50_000, 70_000)
+
+
+def stage_for_update(completed_steps, stage_starts=STAGE_STARTS):
+    return bisect_right(stage_starts, completed_steps) - 1
+
+
+@dataclass(frozen=True)
+class Ramp:
+    delay: int
+    full: int
+
+    def __post_init__(self):
+        if type(self.delay) is not int or type(self.full) is not int or not 0 <= self.delay < self.full:
+            raise ValueError("ramp requires integer 0 <= delay < full")
+
+    def __call__(self, age):
+        return min(1.0, max(0.0, (age - self.delay) / (self.full - self.delay)))
+
+
+@dataclass(frozen=True)
+class ConfidenceRegularization:
+    count: float = 0.005
+    color_aux: float = 0.25
+    count_ramp: Ramp = Ramp(2_000, 8_000)
+    color_aux_ramp: Ramp = Ramp(0, 2_000)
+
+    def __post_init__(self):
+        if isinstance(self.count, bool) or not isfinite(self.count) or self.count < 0:
+            raise ValueError("count coefficient must be finite and nonnegative")
+        if isinstance(self.color_aux, bool) or not isfinite(self.color_aux) or self.color_aux <= 0:
+            raise ValueError("color_aux coefficient must be finite and positive")
+
+
+@dataclass(frozen=True)
+class ConfidenceLoss:
+    total: torch.Tensor
+    rgb: tuple
+    count: tuple
+    weights: tuple
+    color_aux: tuple
+
+
+def confidence_loss(stages, target, *, ssim_fn, completed_steps,
+                    regularization=ConfidenceRegularization(), stage_starts=STAGE_STARTS):
+    if type(completed_steps) is not int or completed_steps < 0:
+        raise ValueError("completed_steps must be a nonnegative integer")
+    if (not stages or len(stages) > len(stage_starts)
+            or completed_steps < stage_starts[len(stages) - 1]):
+        raise ValueError("loss prefixes must be active at completed_steps")
+    gt = target.float().contiguous()
+    rgb, count, weights, aux = [], [], [], []
+    for index, stage in enumerate(stages):
+        if stage.unweighted_image is None:
+            raise ValueError("all active stages require unweighted RGB")
+        pred = stage.image.float().contiguous()
+        raw = stage.unweighted_image.float().contiguous()
+        rgb.append(0.7 * F.l1_loss(pred, gt) + 0.3 * (1 - ssim_fn(pred, gt, reduction="mean")))
+        raw_loss = 0.7 * F.l1_loss(raw, gt) + 0.3 * (1 - ssim_fn(raw, gt, reduction="mean"))
+        count.append(stage.confidence.float().mean())
+        age = completed_steps - stage_starts[index]
+        weights.append(regularization.count * regularization.count_ramp(age))
+        aux.append(regularization.color_aux * regularization.color_aux_ramp(age) * raw_loss)
+    total = sum(rgb)
+    for weight, term in zip(weights, count):
+        total = total + weight * term
+    total = total + sum(aux)
+    return ConfidenceLoss(total, tuple(rgb), tuple(count), tuple(weights), tuple(aux))
     

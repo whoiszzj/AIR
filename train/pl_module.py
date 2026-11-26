@@ -1,5 +1,4 @@
 import os
-import io
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Sequence
@@ -15,6 +14,9 @@ from fused_ssim import fused_ssim
 
 from model.airnet import AIRNet
 from train.utils import build_optimizer, build_lr_scheduler, compute_psnr
+from train.losses import ConfidenceRegularization, Ramp, confidence_loss, stage_for_update, STAGE_STARTS
+from train.checkpoint import VERSION, training_identity, gather_rng, restore_rng
+from train.dataloader import reset_train_iterator
 
 class AIRNetLightningModule(pl.LightningModule):
     """LightningModule wrapping AIRNet for training with logging and custom checkpoints."""
@@ -24,45 +26,43 @@ class AIRNetLightningModule(pl.LightningModule):
         config: Dict[str, Any],
         workspace: str,
         enable_gradient_checkpointing: bool = True,
-        pod: bool = False,
-        log_every: int = 10,
+        log_every: int = 20,
         vis_every: int = 200,
         num_vis_images: int = 32,
         seed: Optional[int] = None,
-        checkpoint_path: Optional[str] = None,
-        num_iterations: int = 0,
-        batch_size_forward: int = 2
+        num_iterations: int = 10000,
+        batch_size_forward: int = 5
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["config"])  # keep CLI params in ckpt
         self.config = config
         self.workspace = workspace
         self.enable_gradient_checkpointing = enable_gradient_checkpointing
-        self.pod = pod
         self.log_every = int(log_every)
         self.vis_every = int(vis_every)
         self.num_vis_images = int(num_vis_images)
         self.seed_value = seed
-        self.checkpoint_path = checkpoint_path
         self.batch_size_forward = int(batch_size_forward)
         
-        self.stage_time_stones = self.config.get("stage_time_stones", None)
-        if self.stage_time_stones is None:
-            # Enable all stages during refinement.
-            self.max_stage = self.config["model"]["head_num"] - 1
-            self.cur_stage = self.max_stage
-        else:
-            self.max_stage = len(self.stage_time_stones)
-            self.cur_stage = 0
-        print(f"================================================")
-        print(f"Stage information:")
-        print(f"Stage time stones: {self.stage_time_stones}")
-        print(f"Max stage: {self.max_stage}")
-        print(f"Cur stage: {self.cur_stage}")
-        print(f"================================================")
-        
+        self.max_stage = self.config["model"]["head_num"] - 1
+        self.cur_stage = 0
+        self.stage_starts = tuple(self.config.get("stage_starts", STAGE_STARTS))[:self.max_stage + 1]
+        if (len(self.stage_starts) != self.max_stage + 1 or self.stage_starts[0] != 0
+                or any(type(step) is not int for step in self.stage_starts)
+                or any(a >= b for a, b in zip(self.stage_starts, self.stage_starts[1:]))):
+            raise ValueError("stage_starts must be increasing optimizer-update counts from zero")
+        cfg = self.config.get("confidence_loss", {})
+        self.regularization = ConfidenceRegularization(
+            count=cfg.get("count", 0.005), color_aux=cfg.get("color_aux", 0.25),
+            count_ramp=Ramp(*cfg.get("count_ramp", (2000, 8000))),
+            color_aux_ramp=Ramp(*cfg.get("color_aux_ramp", (0, 2000))))
+        self._identity = None
+        self._resume_rng = None
+        self._resume_step = None
+        self._resume_data_epoch = None
+        self._resume_observation = None
         # model
-        self.model = AIRNet(**self.config["model"], pod=self.pod)  # type: ignore[index]
+        self.model = AIRNet(**self.config["model"])  # type: ignore[index]
         
         self.head_num = self.config["model"]["head_num"]
         assert self.head_num == self.max_stage + 1, f"head_num must be equal to max_stage + 1, but got {self.head_num} != {self.max_stage + 1}"
@@ -73,42 +73,33 @@ class AIRNetLightningModule(pl.LightningModule):
         # convert to sync batch norm
         self.model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(self.model)
 
-        # resume buffers
-        self._resume_optimizer_state: Optional[Dict[str, Any]] = None
-        self._resume_group_lrs: Optional[List[float]] = None
-        self._resume_lr_state: Optional[Dict[str, Any]] = None
-
-        # optional router anneal steps
         self.total_num_steps: int = int(num_iterations) if num_iterations is not None else 0
 
         # visualization cache
         self._vis_batches: Optional[List[Dict[str, Any]]] = None
 
-        # debug flags
-        self._did_dump_batch_info: bool = False
 
-    def setup(self, stage: Optional[str] = None) -> None:
-        """Apply legacy checkpoint states when trainer is ready."""
-        # apply legacy checkpoint now (weights/optimizer/scheduler) if provided
-        if self.checkpoint_path is not None:
-            self._load_legacy_checkpoint(self.checkpoint_path)
 
-    def update_stage(self) -> None:
-        """Advance stage based on current epoch instead of global step."""
-        if self.cur_stage >= self.max_stage:
+    def update_stage(self):
+        target = stage_for_update(int(self.global_step), self.stage_starts)
+        if target == self.cur_stage:
             return
-        current_epoch = int(self.current_epoch)
-        threshold_epoch = int(self.stage_time_stones[self.cur_stage])
-        if current_epoch >= threshold_epoch:
-            self.cur_stage += 1
-            if self.trainer.is_global_zero:
-                print(f"Stage {self.cur_stage} started (epoch-based)")
-            # Initialize this stage with the previous stage parameters.
-            self.model.gaussian_heads[self.cur_stage].load_state_dict(
-                self.model.gaussian_heads[self.cur_stage - 1].state_dict()
-            )
-            if self.trainer.is_global_zero:
-                print(f"Stage {self.cur_stage} encoder parameters loaded")
+        if target != self.cur_stage + 1 or int(self.global_step) != self.stage_starts[target]:
+            raise RuntimeError("Invalid progressive head activation clock")
+        optimizer = self.trainer.optimizers[0]
+        if any(parameter in optimizer.state for parameter in self.model.gaussian_heads[target].parameters()):
+            raise RuntimeError("Dormant head already has optimizer moments")
+        self.model.clone_next_head(target)
+        self.cur_stage = target
+
+    def on_train_batch_start(self, batch, batch_idx):
+        self.update_stage()
+
+    def data_epoch(self):
+        if self._resume_data_epoch is not None and int(self.global_step) == self._resume_step:
+            return self._resume_data_epoch
+        return int(self.current_epoch)
+
                 
     def on_train_start(self) -> None:
         """Rank-0: prepare visualization batches, save GT once, and run initial visualization."""
@@ -122,9 +113,17 @@ class AIRNetLightningModule(pl.LightningModule):
                 self.visualize_epoch_step(epoch=0, epoch_step=0, batch_size_forward=1)
             except Exception:
                 raise Exception("Initial visualization failed")
+        self._identity = self._checkpoint_identity()
+        if self._resume_rng is not None:
+            restore_rng(self._resume_rng)
+            optimizer = self.trainer.optimizers[0]
+            observation = (len(optimizer.state), [group["lr"] for group in optimizer.param_groups])
+            if (observation != self._resume_observation or int(self.global_step) != self._resume_step
+                    or int(self.current_epoch) != self._resume_data_epoch):
+                raise RuntimeError("Trainer did not restore the complete optimizer, LR, loops and data epoch")
 
     def configure_optimizers(self):
-        """Build optimizer and scheduler from config; step scheduler every batch."""
+        """Retain the original AdamW groups and epoch-based SequentialLR."""
         optimizer = build_optimizer(self.model, self.config["optimizer"])  # type: ignore[index]
         lr_scheduler = build_lr_scheduler(optimizer, self.config["lr_scheduler"])  # type: ignore[index]
         # keep a handle for state restore
@@ -138,20 +137,6 @@ class AIRNetLightningModule(pl.LightningModule):
             },
         }
 
-    def _broadcast_stage(self) -> None:
-        """Broadcast current stage from rank-0 to all ranks to keep DDP processes consistent."""
-        if self.trainer is None or self.trainer.world_size <= 1:
-            return
-        try:
-            stage_tensor = torch.tensor([int(self.cur_stage)], device=self.device, dtype=torch.long)
-            if hasattr(self.trainer.strategy, "broadcast"):
-                stage_tensor = self.trainer.strategy.broadcast(stage_tensor)
-            elif dist.is_available() and dist.is_initialized():
-                dist.broadcast(stage_tensor, src=0)
-            self.cur_stage = int(stage_tensor.item())
-        except Exception:
-            # Keep going even if broadcast fails; better to not crash
-            pass
 
 
     def training_step(self, batch: Dict[str, Any], batch_idx: int) -> torch.Tensor:
@@ -159,69 +144,45 @@ class AIRNetLightningModule(pl.LightningModule):
         image: torch.Tensor = batch["image"].to(self.device)
         outputs = self.model(image, stage=self.cur_stage)
 
-        loss_stage = {}
-        loss = 0
-        for i, stage_outputs in enumerate(outputs["stage_results"]):
-            pseudo_loss = stage_outputs["pseudo_loss"]
-            # Train with pseudo labels first, then fine-tune with rendered images.
-            # Starting directly from rendered images can create unstable gradients.
-            if pseudo_loss is not None:
-                loss_stage[f"loss/pseudo_{i}"] = pseudo_loss.mean()
-                loss += 100 * pseudo_loss.mean()  # Amplify the pseudo-label signal.
-            else:
-                render_image = stage_outputs["image"]
-                s_loss = 0.7 * F.l1_loss(render_image, image, reduction='mean') + 0.3 * (1.0 - fused_ssim(render_image, image, reduction='mean'))
-                loss_stage[f"loss/rgb_{i}"] = s_loss
-                loss += s_loss
-
-        quant_image = outputs["quant_image"]
-        quant_loss = outputs["quant_loss"]
-        if quant_image is not None and quant_loss is not None:
-            s_loss = 0.7 * F.l1_loss(quant_image, image, reduction='mean') + 0.3 * (1.0 - fused_ssim(quant_image, image, reduction='mean'))
-            loss_stage[f"loss/quant_rgb"] = s_loss
-            loss_stage[f"loss/vq"] = quant_loss.mean()
-            loss += (s_loss + quant_loss.mean())
-        
-        
+        objective = confidence_loss(outputs["confidence_stages"], image, ssim_fn=fused_ssim,
+                                    completed_steps=int(self.global_step),
+                                    regularization=self.regularization, stage_starts=self.stage_starts)
+        loss = objective.total
+        loss_stage = {f"loss/rgb_{i}": term for i, term in enumerate(objective.rgb)}
+        loss_stage["loss/aux"] = sum(objective.color_aux)
+        loss_stage["loss/count"] = sum(weight * term for weight, term in zip(objective.weights, objective.count))
         with torch.no_grad():
             # metrics for debug
-            should_log = (self.global_step % self.log_every == 0)
+            should_log = ((self.global_step + 1) % self.log_every == 0)
             if should_log:
 
                 self.log("train/G-Res", outputs['gaussian_num'].mean()/(image.shape[2]*image.shape[3]), on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
                 self.log("train/RUsage", outputs['router_usage'].mean(), on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
                 
                 self.log("loss/total", loss, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
-                if quant_loss is not None:
-                    self.log("loss/vq", quant_loss.mean(), on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
                 
                 for k, v in loss_stage.items():
                     self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
                 psnr_stage = {}
                 for i, stage_outputs in enumerate(outputs["stage_results"]):
                     psnr_stage[f"train/psnr_{i}"] = compute_psnr(stage_outputs["image"], image).mean()
-                    pseudo_loss = stage_outputs["pseudo_loss"]
-                    if pseudo_loss is not None:
-                        psnr_stage[f"train/psnr_pseudo_{i}"] = compute_psnr(outputs["stage_results"][i]["last_image"], image).mean()
-                if quant_image is not None:
-                    psnr_stage[f"train/psnr_vq"] = compute_psnr(quant_image, image).mean()
+                    self.log(f"train/conf_mean_{i}", stage_outputs["confidence"].mean(),
+                             on_step=True, on_epoch=False, sync_dist=True, prog_bar=True)
                         
                 for k, v in psnr_stage.items():
-                    if "pseudo" in k:
-                        self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=False)
-                    else:
-                        self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
+                    self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
 
         return loss
     
-    def on_train_epoch_start(self) -> None:
-        """Log learning rate at the beginning of each epoch."""
-        # log lr
-        opt = self.optimizers()
-        if isinstance(opt, list):
-            opt = opt[0]
-        lr = opt.param_groups[0]["lr"]
-        self.log("lr", lr, on_step=False, on_epoch=True, sync_dist=True, prog_bar=False)
+    def on_train_epoch_start(self):
+        if self._resume_rng is not None:
+            self.trainer.train_dataloader.generator.set_state(self._resume_rng["train_generator"].cpu())
+            self._validation_loader().generator.set_state(self._resume_rng["val_generator"].cpu())
+            self._resume_rng = None
+        reset_train_iterator(self.trainer)
+        self.log("lr", self.trainer.optimizers[0].param_groups[0]["lr"],
+                 on_step=False, on_epoch=True, sync_dist=True, prog_bar=False)
+
     
     
     def on_train_batch_end(self, outputs, batch, batch_idx: int) -> None:
@@ -238,153 +199,57 @@ class AIRNetLightningModule(pl.LightningModule):
             except Exception:
                 raise Exception("Visualization failed")
 
-    def on_train_epoch_end(self) -> None:
-        """Epoch-based stage update/broadcast on all ranks; checkpoint saving on rank-0."""
-        if self.trainer is None:
-            return
-        
-        # Advance stage and broadcast once per epoch (all ranks execute)
-        self.update_stage()
-
-        # Rank-0 only: save checkpoint using epoch index as identifier
-        if not self.trainer.is_global_zero:
-            return
-        try:
-            epoch_index = int(self.current_epoch)
-            self._save_legacy_checkpoints(epoch_index)
-        except Exception:
-            raise Exception("Checkpoint saving failed")
 
     # -------- Validation --------
     # Purpose: Reset per-epoch validation accumulators to enable a single distributed sync at epoch end.
-    def _reset_val_accumulators(self) -> None:
-        """Reset validation accumulators on the correct device (called once per validation epoch)."""
-        num_stages = int(self.cur_stage) + 1
-        device = self.device
-        # Stage PSNR: accumulate sum/count per stage.
-        self._val_psnr_sum = torch.zeros(num_stages, device=device, dtype=torch.float32)
-        self._val_psnr_cnt = torch.zeros(num_stages, device=device, dtype=torch.float32)
-        # Misc scalars: [psnr_q, quant_rgb_loss, vq, G-Res, RUsage]
-        self._val_misc_sum = torch.zeros(5, device=device, dtype=torch.float32)
-        self._val_misc_cnt = torch.zeros(5, device=device, dtype=torch.float32)
+    def _reset_val_accumulators(self):
+        self._validation_paths = (None, 0.1, 0.2, 0.3, 0.4, 0.5)
+        self._val_sum = torch.zeros((7, self.cur_stage + 1, 3), dtype=torch.float64, device=self.device)
+        self._val_count = torch.zeros(7, dtype=torch.int64, device=self.device)
+
 
     # Purpose: Ensure accumulators are initialized before validation batches run.
     def on_validation_epoch_start(self) -> None:
         """Initialize validation accumulators for a single all_reduce in epoch end."""
         self._reset_val_accumulators()
 
-    def validation_step(self, batch: Dict[str, Any], batch_idx: int) -> None:
-        """Accumulate validation metrics locally; reduce once at epoch end to avoid DDP drift."""
-        if os.environ.get("IGI_DEBUG_BATCHINFO", "0") == "2":
-            self._maybe_dump_batch_info(batch, batch_idx)
-        
-        image: torch.Tensor = batch["image"].to(self.device)
-        outputs = self.model(image, stage=self.cur_stage)
-
-        # Lazily init accumulators in case hooks are skipped (e.g., sanity check quirks).
-        if not hasattr(self, "_val_psnr_sum"):
-            self._reset_val_accumulators()
-
-        with torch.no_grad():
-            # Stage PSNR
-            stage_results = outputs.get("stage_results", [])
-            for i, stage_outputs in enumerate(stage_results):
-                if i >= int(self.cur_stage) + 1:
-                    break
-                psnr_val = compute_psnr(stage_outputs["image"], image).mean()
-                self._val_psnr_sum[i] += psnr_val.detach().to(torch.float32)
-                self._val_psnr_cnt[i] += 1.0
-
-            # Quantized branch (optional)
-            quant_image = outputs.get("quant_image", None)
-            quant_loss = outputs.get("quant_loss", None)
-            if quant_image is not None:
-                psnr_q = compute_psnr(quant_image, image).mean()
-                self._val_misc_sum[0] += psnr_q.detach().to(torch.float32)
-                self._val_misc_cnt[0] += 1.0
-
-                quant_rgb_loss = 0.7 * F.l1_loss(quant_image, image, reduction="mean") + 0.3 * (
-                    1.0 - fused_ssim(quant_image, image, reduction="mean")
-                )
-                self._val_misc_sum[1] += quant_rgb_loss.detach().to(torch.float32)
-                self._val_misc_cnt[1] += 1.0
-
-            if quant_loss is not None:
-                vq_val = quant_loss.mean()
-                self._val_misc_sum[2] += vq_val.detach().to(torch.float32)
-                self._val_misc_cnt[2] += 1.0
-
-            # Global stats
-            g_res = outputs["gaussian_num"].mean() / (image.shape[2] * image.shape[3])
-            r_usage = outputs["router_usage"].mean()
-            self._val_misc_sum[3] += g_res.detach().to(torch.float32)
-            self._val_misc_cnt[3] += 1.0
-            self._val_misc_sum[4] += r_usage.detach().to(torch.float32)
-            self._val_misc_cnt[4] += 1.0
+    def validation_step(self, batch, batch_idx):
+        image = batch["image"].to(self.device)
+        for path_index, threshold in enumerate(self._validation_paths):
+            stages = self.model(image, stage=self.cur_stage, threshold=threshold)["confidence_stages"]
+            self._val_count[path_index] += image.shape[0]
+            for index, row in enumerate(stages):
+                self._val_sum[path_index, index, 0] += compute_psnr(row.image, image).double().sum()
+                self._val_sum[path_index, index, 1] += row.cumulative_count.double().sum()
+                self._val_sum[path_index, index, 2] += row.confidence.flatten(1).double().mean(1).sum()
+                if threshold is None:
+                    self._val_sum[6, index, 0] += compute_psnr(row.unweighted_image, image).double().sum()
+                    self._val_sum[6, index, 1:] = self._val_sum[0, index, 1:]
+            if threshold is None:
+                self._val_count[6] += image.shape[0]
 
 
-    def on_validation_epoch_end(self) -> None:
-        """Reduce accumulated validation metrics once and log/print on rank-0."""
-        if self.trainer is None:
-            return
-        try:
-            # Pack all scalars into one vector so we all_reduce only once.
-            vec = torch.cat(
-                [self._val_psnr_sum, self._val_psnr_cnt, self._val_misc_sum, self._val_misc_cnt],
-                dim=0,
-            )
-            if dist.is_available() and dist.is_initialized():
-                dist.all_reduce(vec, op=dist.ReduceOp.SUM)
 
-            s = int(self.cur_stage) + 1
-            psnr_sum = vec[0:s]
-            psnr_cnt = vec[s : 2 * s].clamp_min(1.0)
-            misc_sum = vec[2 * s : 2 * s + 5]
-            misc_cnt = vec[2 * s + 5 : 2 * s + 10]
-
-            psnr_avg = psnr_sum / psnr_cnt
-            misc_avg = misc_sum / misc_cnt.clamp_min(1.0)
-
-            if self.trainer.is_global_zero:
-                # Log only on rank-0 to avoid duplicated logger entries.
-                for i in range(s):
-                    self.log(f"val/psnr_{i}", psnr_avg[i].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-
-                # misc_avg: [psnr_q, quant_rgb_loss, vq, G-Res, RUsage]
-                if float(misc_cnt[0].detach().cpu().item()) > 0:
-                    self.log("val/psnr_q", misc_avg[0].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-                if float(misc_cnt[1].detach().cpu().item()) > 0:
-                    self.log("val/quant_rgb_loss", misc_avg[1].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-                if float(misc_cnt[2].detach().cpu().item()) > 0:
-                    self.log("val/vq", misc_avg[2].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-                self.log("val/G-Res", misc_avg[3].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-                self.log("val/RUsage", misc_avg[4].detach(), on_step=False, on_epoch=True, sync_dist=False, prog_bar=False)
-
-                pairs = [f"val/psnr_{i}={float(psnr_avg[i].detach().cpu().item()):.6f}" for i in range(s)]
-                pairs.append(f"val/G-Res={float(misc_avg[3].detach().cpu().item()):.6f}")
-                pairs.append(f"val/RUsage={float(misc_avg[4].detach().cpu().item()):.6f}")
-                if float(misc_cnt[0].detach().cpu().item()) > 0:
-                    pairs.append(f"val/psnr_q={float(misc_avg[0].detach().cpu().item()):.6f}")
-                if float(misc_cnt[1].detach().cpu().item()) > 0:
-                    pairs.append(f"val/quant_rgb_loss={float(misc_avg[1].detach().cpu().item()):.6f}")
-                if float(misc_cnt[2].detach().cpu().item()) > 0:
-                    pairs.append(f"val/vq={float(misc_avg[2].detach().cpu().item()):.6f}")
-                self.print(f"[Validation][epoch={int(self.current_epoch)}] " + ", ".join(pairs))
-        except Exception:
-            pass
+    def on_validation_epoch_end(self):
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(self._val_sum, op=dist.ReduceOp.SUM)
+            dist.all_reduce(self._val_count, op=dist.ReduceOp.SUM)
+        expected = int(self.config["valid_data"]["max_valid_num"])
+        if not self.trainer.sanity_checking and not torch.all(self._val_count == expected):
+            raise RuntimeError("Validation must visit every frozen image once on each path")
+        means = self._val_sum / self._val_count.clamp_min(1).view(-1, 1, 1)
+        for path_index, label in enumerate(("soft", "hard_0.1", "hard_0.2", "hard_0.3", "hard_0.4", "hard_0.5", "color_only_same_gaussians")):
+            for index in range(self.cur_stage + 1):
+                for field, value in zip(("psnr", "points", "confidence"), means[path_index, index]):
+                    self.log(f"val/{label}/{field}_{index}", value, on_step=False, on_epoch=True,
+                             sync_dist=True, reduce_fx="mean", prog_bar=False)
+                if path_index == 0:
+                    self.log(f"val/psnr_{index}", means[0, index, 0], on_step=False, on_epoch=True,
+                             sync_dist=True, reduce_fx="mean", prog_bar=False)
+        self.print("[Validation] " + ", ".join(f"PSNR{i + 1}={float(value):.6f}" for i, value in enumerate(means[0, :, 0])))
 
 
-    def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure):
-        """Perform optimizer step with closure (Lightning v2-compatible)."""
-        try:
-            optimizer.step(closure=optimizer_closure)
-            optimizer.zero_grad()
-        except Exception:
-            # fallback: call closure then step if needed
-            if optimizer_closure is not None:
-                optimizer_closure()
-            optimizer.step()
-            optimizer.zero_grad()
+
 
     # -------- Visualization helpers --------
     def prepare_vis_batches(self, data_config: Dict[str, Any], batch_size_forward: int) -> None:
@@ -573,138 +438,68 @@ class AIRNetLightningModule(pl.LightningModule):
                         cv2.imwrite(str(sub.joinpath("image_points.png")), cv2.cvtColor(overlay, cv2.COLOR_RGB2BGR))
         self.model.train()
 
-    def _load_legacy_checkpoint(self, ckpt: str) -> None:
-        """Load legacy checkpoints into module/model and stash optimizer/scheduler states."""
-        # Load arbitrary checkpoint payloads with full Python object support when needed.
-        def _load_dict(path):
-            if not path.exists():
-                return None
-            try:
-                return torch.load(path, map_location="cpu", weights_only=False)
-            except Exception:
-                raise Exception(f"Failed to load checkpoint from {path}")
 
-        # Load only parameters whose names and shapes match the current model.
-        def _load_state_dict_with_missing_keys(state_dict, prefix: str = "model"):
-            current_state_dict = self.model.state_dict()
-            matched_state_dict = {}
-            skipped_shape_keys = []
+    def _validation_loader(self):
+        loader = self.trainer.val_dataloaders
+        if isinstance(loader, (list, tuple)):
+            if len(loader) != 1:
+                raise RuntimeError("Exactly one frozen validation loader is required")
+            loader = loader[0]
+        return loader
 
-            for key, value in state_dict.items():
-                if key not in current_state_dict:
-                    continue
-                if current_state_dict[key].shape != value.shape:
-                    skipped_shape_keys.append(
-                        f"{key}: ckpt={tuple(value.shape)} current={tuple(current_state_dict[key].shape)}"
-                    )
-                    continue
-                matched_state_dict[key] = value
+    def _checkpoint_identity(self):
+        identity = training_identity(self.config)
+        identity["recipe"] = {"seed": self.seed_value, "batch_size": self.batch_size_forward,
+                              "num_iterations": self.total_num_steps,
+                              "gradient_checkpointing": self.enable_gradient_checkpointing,
+                              "precision": str(self.trainer.precision),
+                              "accumulate_grad_batches": self.trainer.accumulate_grad_batches,
+                              "datasets": self._data_identity}
+        return identity
 
-            missing_keys, unexpected_keys = self.model.load_state_dict(matched_state_dict, strict=False)
+    def on_save_checkpoint(self, checkpoint):
+        identity = self._checkpoint_identity()
+        if identity != self._identity:
+            raise RuntimeError("Production sources, native installation or recipe changed during training")
+        checkpoint["production_version"] = VERSION
+        checkpoint["training_identity"] = identity
+        checkpoint["model_config"] = self.config["model"]
+        checkpoint["active_stage"] = self.cur_stage
+        checkpoint["next_data_epoch"] = int(self.current_epoch) + 1
+        checkpoint["rank_rng"] = gather_rng({
+            "train_generator": self.trainer.train_dataloader.generator.get_state(),
+            "val_generator": self._validation_loader().generator.get_state(),
+            "next_data_epoch": int(self.current_epoch) + 1})
 
-            if skipped_shape_keys:
-                print(f"Skipped {prefix} keys with mismatched shapes:")
-                for key in skipped_shape_keys:
-                    print(f"  - {key}")
-
-            if missing_keys:
-                print(f"Missing {prefix} keys after partial load: {missing_keys}")
-
-            if unexpected_keys:
-                print(f"Unexpected {prefix} keys skipped during load: {unexpected_keys}")
-
-        try:
-            if ckpt.endswith(".pt"):
-                # 1) Main weights: only the model weights are needed.
-                data = torch.load(ckpt, map_location="cpu", weights_only=True)
-                if "model" in data:
-                    _load_state_dict_with_missing_keys(data["model"])
-
-                # 2) sibling files
-                base = Path(ckpt)
-                stem = base.stem
-                if stem.isdigit():
-                    i_step = int(stem)
-                    opt_path = base.parent.joinpath(f"{i_step:08d}_optimizer.pt")
-                    opt = _load_dict(opt_path)
-                    if opt is not None:
-                        self._resume_optimizer_state = opt.get("optimizer", None)
-                        self._resume_lr_state = opt.get("lr_scheduler", None)
-                print(f"Loaded checkpoint from {ckpt}")
-                        
-            elif ckpt == "latest":
-                latest_path = Path(self.workspace, "checkpoint", "latest.pt")
-                if latest_path.exists():
-                    latest = torch.load(latest_path, map_location="cpu", weights_only=True)
-                    i_step = int(latest.get("epoch", 0))
-                    model_path = latest_path.parent.joinpath(f"{i_step:08d}.pt")
-                    opt_path = latest_path.parent.joinpath(f"{i_step:08d}_optimizer.pt")
-                    model_dict = _load_dict(model_path)
-                    if model_dict is not None and "model" in model_dict:
-                        _load_state_dict_with_missing_keys(model_dict["model"])
-                    opt = _load_dict(opt_path)
-                    if opt is not None:
-                        self._resume_optimizer_state = opt.get("optimizer", None)
-                        self._resume_lr_state = opt.get("lr_scheduler", None)
-                    print(f"Loaded checkpoint from {model_path}")
-            else:
-                # step index
-                i_step = int(ckpt)
-                model_path = Path(self.workspace, "checkpoint", f"{i_step:08d}.pt")
-                opt_path = Path(self.workspace, "checkpoint", f"{i_step:08d}_optimizer.pt")
-                model_dict = _load_dict(model_path)
-                if model_dict is not None and "model" in model_dict:
-                    _load_state_dict_with_missing_keys(model_dict["model"])
-                opt = _load_dict(opt_path)
-                if opt is not None:
-                    self._resume_optimizer_state = opt.get("optimizer", None)
-                    self._resume_lr_state = opt.get("lr_scheduler", None)
-        except Exception:
-            raise Exception(f"Failed to load checkpoint from {ckpt}")
-
-    def _save_legacy_checkpoints(self, epoch: int) -> None:
-        """Save model/optimizer/scheduler and latest meta in the original .pt layout (rank 0)."""
-        if self.trainer is None or not self.trainer.is_global_zero:
-            return
-        try:
-            save_root = Path(self.workspace, "checkpoint")
-            save_root.mkdir(parents=True, exist_ok=True)
-
-            # model weights
-            model_bytes: bytes
-            with io.BytesIO() as f:
-                torch.save({
-                    "model_config": self.config["model"],  # type: ignore[index]
-                    "model": self.model.state_dict(),
-                    "epoch": self.current_epoch,
-                }, f)
-                model_bytes = f.getvalue()
-            (save_root / f"{epoch:08d}.pt").write_bytes(model_bytes)
-
-            # optimizer + scheduler
-            opt = self.optimizers()
-            if isinstance(opt, list):
-                opt = opt[0]
-            lr_state = self._lr_scheduler_obj.state_dict() if hasattr(self, "_lr_scheduler_obj") and self._lr_scheduler_obj is not None else {}
-            opt_bytes: bytes
-            with io.BytesIO() as f:
-                torch.save({
-                    "model_config": self.config["model"],  # type: ignore[index]
-                    "epoch": epoch,
-                    "optimizer": opt.state_dict(),
-                    "lr_scheduler": lr_state,
-                }, f)
-                opt_bytes = f.getvalue()
-            (save_root / f"{epoch:08d}_optimizer.pt").write_bytes(opt_bytes)
-
-            # latest meta
-            latest_bytes: bytes
-            with io.BytesIO() as f:
-                torch.save({
-                    "model_config": self.config["model"],  # type: ignore[index]
-                    "epoch": self.current_epoch,
-                }, f)
-                latest_bytes = f.getvalue()
-            (save_root / "latest.pt").write_bytes(latest_bytes)
-        except Exception:
-            pass
+    def on_load_checkpoint(self, checkpoint):
+        identity = self._checkpoint_identity()
+        if checkpoint.get("production_version") != VERSION or checkpoint.get("training_identity") != identity:
+            raise RuntimeError("Checkpoint production version, sources, native library or recipe mismatch")
+        step = checkpoint.get("global_step")
+        stage = checkpoint.get("active_stage")
+        states = checkpoint.get("rank_rng")
+        expected_stage = sum(step > boundary for boundary in self.stage_starts[1:]) if type(step) is int else -1
+        if (type(step) is not int or step <= 0 or self.total_num_steps <= 0
+                or step % self.total_num_steps or type(stage) is not int or stage != expected_stage
+                or not isinstance(states, list) or len(states) != int(self.trainer.world_size)
+                or any(not isinstance(row, dict) or set(row) != {"python", "numpy", "torch", "cuda", "rank", "train_generator", "val_generator", "next_data_epoch"}
+                       for row in states)
+                or [row["rank"] for row in states] != list(range(int(self.trainer.world_size)))
+                or any(row["next_data_epoch"] != checkpoint.get("next_data_epoch")
+                       or not all(isinstance(row[key], torch.Tensor) for key in ("torch", "cuda", "train_generator", "val_generator"))
+                       for row in states)
+                or len(checkpoint.get("optimizer_states", [])) != 1
+                or len(checkpoint.get("lr_schedulers", [])) != 1 or not checkpoint.get("loops")):
+            raise RuntimeError("Incomplete native epoch/optimizer/scheduler/RNG checkpoint")
+        optimizer = checkpoint["optimizer_states"][0]
+        self._resume_observation = (len(optimizer["state"]),
+                                    [group["lr"] for group in optimizer["param_groups"]])
+        self._identity = identity
+        self.cur_stage = stage
+        self._resume_step = step
+        self._resume_data_epoch = checkpoint["next_data_epoch"]
+        if (type(checkpoint.get("epoch")) is not int or type(self._resume_data_epoch) is not int
+                or self._resume_data_epoch != checkpoint["epoch"] + 1):
+            raise RuntimeError("Checkpoint data epoch mismatch")
+        self._resume_rng = states[int(self.global_rank)]
+        restore_rng(self._resume_rng)

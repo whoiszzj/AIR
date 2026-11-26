@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from gsplat import project_gaussians_2d_scale_rot, rasterize_gaussians_sum
-from fused_ssim import fused_ssim
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -79,73 +78,6 @@ def render(xy, scaling, rotation, color, H, W):
     # out_img = torch.clamp(out_img, 0, 1)  # [H, W, 3]
     out_img = out_img.view(H, W, 3).permute(2, 0, 1).contiguous()
     return {"image": out_img, "alpha": out_alpha}
-
-@torch.no_grad()
-def _adam_update(p, g, m, v, t, lr, b1=0.9, b2=0.999, eps=1e-8):
-    m.mul_(b1).add_(g, alpha=1 - b1)
-    v.mul_(b2).addcmul_(g, g, value=1 - b2)
-    m_hat = m / (1 - b1 ** t)
-    v_hat = v / (1 - b2 ** t)
-    p.addcdiv_(m_hat, (v_hat.sqrt() + eps), value=-lr)
-
-
-# Optimize pseudo gaussians to match a target image with SSIM and L1 loss.
-def render_pseudo(
-    gaussian_raw, patch_center,
-    target_img,                   # [3, H, W] or [H, W, 3]
-    H, W,
-    patch_size: int,
-    mask: torch.Tensor = None,  #[L,]
-    step: int = 10,
-    lr: float = 1e-3,
-):
-    # Ensure optimization and fused ops are executed in float32 under mixed precision.
-    gaussian_raw_u = gaussian_raw.detach().clone().to(torch.float32)
-    patch_center = patch_center.to(torch.float32)
-    target_img = target_img.to(torch.float32)
-
-    m_ = torch.zeros_like(gaussian_raw_u) 
-    v_ = torch.zeros_like(gaussian_raw_u)
-
-    first_img = None
-    first_alpha = None
-    last_img = None
-
-    with torch.enable_grad():
-        for t in range(1, step + 1):
-            gaussian_raw_u.requires_grad_(True)
-            
-            xy = torch.tanh(gaussian_raw_u[:, 0:2]) * patch_size + patch_center
-            xy = pixel_to_xy(xy, H, W)
-            scaling = torch.sigmoid(gaussian_raw_u[:, 2:4]) * patch_size + 0.5
-            rotation = torch.sigmoid(gaussian_raw_u[:, 4:5]) * 2 * torch.pi
-            color = torch.tanh(gaussian_raw_u[:, 5:8])
-            
-            out = render(xy, scaling, rotation, color, H, W)  # dict: {"image": [3,H,W]}
-            img = out["image"]
-            if first_img is None:
-                first_img = img.detach()
-                first_alpha = out["alpha"].detach()
-
-            loss = 0.7 * F.l1_loss(img, target_img) + 0.3 * (1.0 - fused_ssim(img.unsqueeze(0), target_img.unsqueeze(0))) 
-
-            grads = torch.autograd.grad(loss, [gaussian_raw_u])
-            g_ = grads[0].detach()
-            if mask is not None:
-                g_ = g_ * mask.unsqueeze(1)
-            _adam_update(gaussian_raw_u, g_, m_, v_, t, lr)
-
-            gaussian_raw_u = gaussian_raw_u.detach()
-            last_img = img.detach()
-
-    pseudo_gaussian = gaussian_raw_u
-
-    return {
-        "first_img": first_img,
-        "first_alpha": first_alpha,
-        "last_image": last_img,  
-        "pseudo_gaussian": pseudo_gaussian,
-    }
 
 def pixel_to_xy(pixel, H, W):
     x = pixel[..., 0] / (max(W - 1, 1)) * 2 - 1

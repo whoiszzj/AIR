@@ -7,6 +7,7 @@ from torch import Tensor
 from torch.autograd import Function
 
 import gsplat.cuda as _C
+from ._validation import validate_projection
 
 
 def project_gaussians_2d_scale_rot(
@@ -21,7 +22,10 @@ def project_gaussians_2d_scale_rot(
     """This function projects 3D gaussians to 2D using the EWA splatting method for gaussian splatting.
 
     Note:
-        This function is differentiable w.r.t the means3d, scales and quats inputs.
+        Supports FP32 CUDA means/scales of shape (N, 2) and rotation (N, 1),
+        with N > 0 and no leading batch dimensions. tile_bounds must match
+        the fixed 16x16 grid. Noncontiguous inputs are copied contiguously.
+        This function is differentiable w.r.t means2d, scales2d and rotation.
 
     Args:
        means3d (Tensor): xyzs of gaussians.
@@ -48,6 +52,7 @@ def project_gaussians_2d_scale_rot(
         - **conics** (Tensor): conic parameters for 2D gaussian.
         - **num_tiles_hit** (Tensor): number of tiles hit per gaussian.
     """
+    validate_projection(means2d, scales2d, rotation, img_height, img_width, tile_bounds)
     return _ProjectGaussians2dScaleRot.apply(
         means2d.contiguous(),
         scales2d.contiguous(),
@@ -73,9 +78,8 @@ class _ProjectGaussians2dScaleRot(Function):
             tile_bounds: Tuple[int, int, int],
             clip_thresh: float = 0.01,
     ):
-        num_points = means2d.shape[-2]
-        if num_points < 1 or means2d.shape[-1] != 2:
-            raise ValueError(f"Invalid shape for means2d: {means2d.shape}")
+        validate_projection(means2d, scales2d, rotation, img_height, img_width, tile_bounds)
+        num_points = means2d.shape[0]
         (
             xys,
             depths,

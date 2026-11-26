@@ -69,12 +69,18 @@ inline __device__ bool compute_cov2d_bounds(const float3 cov2d, float3 &conic, f
 inline __device__ void cov2d_to_conic_vjp(
     const float3 &conic, const float3 &v_conic, float3 &v_cov2d
 ) {
-    // conic = inverse cov2d
+    // conic = inverse cov2d, packed as the unique entries (a, b, c)
+    // of the symmetric matrix [[a, b], [b, c]]. v_conic.y is dL/db.
+    // Split that derivative across both off-diagonal matrix entries so
+    // their Frobenius contraction contributes dL/db once, not twice.
     // df/d_cov2d = -conic * df/d_conic * conic
     glm::mat2 X = glm::mat2(conic.x, conic.y, conic.y, conic.z); // 保持列主序矩阵
-    glm::mat2 G = glm::mat2(v_conic.x, v_conic.y, v_conic.y, v_conic.z);
+    const float half_v_conic_y = 0.5f * v_conic.y;
+    glm::mat2 G = glm::mat2(v_conic.x, half_v_conic_y, half_v_conic_y, v_conic.z);
     glm::mat2 v_Sigma = -X * G * X; // 保持列主序乘法
 
+    // Store symmetric matrix-gradient entries. The scale/rotation VJP
+    // contracts both off-diagonal entries with its existing factor of 2.
     // 调整访问方式，因为 v_Sigma 是列主序存储的
     v_cov2d.x = v_Sigma[0][0];  // Sigma_11
     v_cov2d.y = v_Sigma[0][1];  // Sigma_12
