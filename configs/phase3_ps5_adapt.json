@@ -1,0 +1,64 @@
+{
+  "extends": "common.json",
+  "model": {
+    "init_pretrained": false,
+    "gaussian_head_config": {
+      "scaffold": {
+        "patch_size": 5
+      }
+    }
+  },
+  "optimizer": {
+    "type": "AdamW",
+    "params": [
+      {
+        "params": {
+          "include": [
+            "*"
+          ],
+          "exclude": [
+            "*backbone.*"
+          ]
+        },
+        "lr": 1.25e-05
+      },
+      {
+        "params": {
+          "include": [
+            "*backbone.*"
+          ]
+        },
+        "lr": 1.25e-06
+      }
+    ]
+  },
+  "lr_scheduler": {
+    "type": "StepLR",
+    "params": {
+      "step_size": 5,
+      "gamma": 0.5
+    }
+  },
+  "training": {
+    "mode": "soft_hard",
+    "stage_policy": "all",
+    "start_step": 0,
+    "end_step": 50000,
+    "batch_size": 3,
+    "loss_step_offset": 140000,
+    "hard_weight": 1.0,
+    "selection": {
+      "kind": "confidence",
+      "sample": {
+        "lower": 0.0,
+        "upper": 0.5
+      },
+      "eval_threshold": 0.5
+    }
+  },
+  "initialization": {
+    "mode": "nn_only",
+    "policy": "ps7_to_ps5_bicubic_antialias_area_v1",
+    "parent_step": 140000
+  }
+}

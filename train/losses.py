@@ -124,31 +124,100 @@ class ConfidenceLoss:
     count: tuple
     weights: tuple
     color_aux: tuple
+    ssim: tuple
+
+
+def _reconstruction(pred, target, ssim_fn):
+    pred = pred.float().contiguous()
+    similarity = ssim_fn(pred, target, reduction="mean")
+    return 0.7 * F.l1_loss(pred, target) + 0.3 * (1 - similarity), similarity.detach()
 
 
 def confidence_loss(stages, target, *, ssim_fn, completed_steps,
-                    regularization=ConfidenceRegularization(), stage_starts=STAGE_STARTS):
+                    regularization=ConfidenceRegularization(), stage_starts=STAGE_STARTS, mature_heads=False):
     if type(completed_steps) is not int or completed_steps < 0:
         raise ValueError("completed_steps must be a nonnegative integer")
     if (not stages or len(stages) > len(stage_starts)
-            or completed_steps < stage_starts[len(stages) - 1]):
+            or (not mature_heads and completed_steps < stage_starts[len(stages) - 1])):
         raise ValueError("loss prefixes must be active at completed_steps")
     gt = target.float().contiguous()
-    rgb, count, weights, aux = [], [], [], []
+    rgb, count, weights, aux, ssim = [], [], [], [], []
     for index, stage in enumerate(stages):
         if stage.unweighted_image is None:
-            raise ValueError("all active stages require unweighted RGB")
-        pred = stage.image.float().contiguous()
-        raw = stage.unweighted_image.float().contiguous()
-        rgb.append(0.7 * F.l1_loss(pred, gt) + 0.3 * (1 - ssim_fn(pred, gt, reduction="mean")))
-        raw_loss = 0.7 * F.l1_loss(raw, gt) + 0.3 * (1 - ssim_fn(raw, gt, reduction="mean"))
+            raise ValueError("all active soft stages require unweighted RGB")
+        term, similarity = _reconstruction(stage.image, gt, ssim_fn)
+        rgb.append(term)
+        ssim.append(similarity)
+        raw_loss, _ = _reconstruction(stage.unweighted_image, gt, ssim_fn)
         count.append(stage.confidence.float().mean())
         age = completed_steps - stage_starts[index]
-        weights.append(regularization.count * regularization.count_ramp(age))
-        aux.append(regularization.color_aux * regularization.color_aux_ramp(age) * raw_loss)
+        count_ramp = 1.0 if mature_heads else regularization.count_ramp(age)
+        aux_ramp = 1.0 if mature_heads else regularization.color_aux_ramp(age)
+        weights.append(regularization.count * count_ramp)
+        aux.append(regularization.color_aux * aux_ramp * raw_loss)
     total = sum(rgb)
     for weight, term in zip(weights, count):
         total = total + weight * term
     total = total + sum(aux)
-    return ConfidenceLoss(total, tuple(rgb), tuple(count), tuple(weights), tuple(aux))
-    
+    return ConfidenceLoss(total, tuple(rgb), tuple(count), tuple(weights), tuple(aux), tuple(ssim))
+
+
+def sample_hard_threshold(completed_steps: int, seed: int = 114514,
+                          lower: float = 0.0, upper: float = 0.5) -> float:
+    """Draw the same uniform threshold on each rank for this update."""
+    from random import Random
+    if (type(completed_steps) is not int or completed_steps < 0 or type(seed) is not int
+            or not 0 <= lower < upper <= 1):
+        raise ValueError("invalid hard threshold clock, seed or interval")
+    return Random(seed + completed_steps * 1_000_003).uniform(lower, upper)
+
+
+@dataclass(frozen=True)
+class TrainingObjective:
+    total: torch.Tensor
+    soft: ConfidenceLoss
+    hard_rgb: tuple
+    hard_ssim: tuple
+    quant_rgb: torch.Tensor | None = None
+    quant_ssim: torch.Tensor | None = None
+    quant_parameters: torch.Tensor | None = None
+
+
+def training_objective(paths, target, *, ssim_fn, completed_steps, regularization,
+                       stage_starts, hard_weight=1.0, quantization_loss=None, shared_only=False):
+    if shared_only and quantization_loss is None:
+        raise ValueError("Shared-only training requires the quantization objective")
+    # QAT starts its own clock with pretrained heads and fully active regularization.
+    soft = confidence_loss(paths["soft"]["confidence_stages"], target, ssim_fn=ssim_fn,
+                           completed_steps=completed_steps, regularization=regularization,
+                           stage_starts=stage_starts, mature_heads=quantization_loss is not None)
+    if "hard" not in paths:
+        if quantization_loss is not None:
+            raise ValueError("Quantization requires the physically pruned Hard/raw branch")
+        return TrainingObjective(soft.total, soft, (), ())
+    hard = paths["hard"]["confidence_stages"]
+    if (len(hard) != len(soft.rgb) or isinstance(hard_weight, bool)
+            or not isfinite(hard_weight) or hard_weight <= 0):
+        raise ValueError("Hard prefixes must match soft prefixes and have a positive reconstruction weight")
+    gt = target.float().contiguous()
+    terms, ssim = [], []
+    for row in hard:
+        if row.unweighted_image is not None:
+            raise ValueError("Hard/raw has no separate color auxiliary loss")
+        term, similarity = _reconstruction(row.image, gt, ssim_fn)
+        terms.append(term)
+        ssim.append(similarity)
+    total = soft.total + hard_weight * sum(terms)
+    result = (total, soft, tuple(terms), tuple(ssim))
+    hard_output = paths["hard"]
+    if quantization_loss is None:
+        if "quant_image" in hard_output:
+            raise ValueError("Codec output requires an explicit quantization objective")
+        return TrainingObjective(*result)
+    if "quant_image" not in hard_output or "quant_image" in paths["soft"]:
+        raise ValueError("Quantized reconstruction must come only from the final Hard/raw union")
+    quant_rgb, quant_ssim = _reconstruction(hard_output["quant_image"], gt, ssim_fn)
+    quant_parameters = hard_output["quant_loss"].mean()
+    quant_total = quantization_loss["rgb"] * quant_rgb + quantization_loss["parameters"] * quant_parameters
+    total = quant_total if shared_only else total + quant_total
+    return TrainingObjective(total, *result[1:], quant_rgb, quant_ssim, quant_parameters)

@@ -19,15 +19,21 @@ class GaussianHeadViT(nn.Module):
         encoder: Dict[str, Any],
         neck: Dict[str, Any],
         gaussian_feat_decoder: Dict[str, Any],
-        patch_embedding: Dict[str, Any],
+        patch_embedding: Optional[Dict[str, Any]] = None,
+        scaffold: Optional[Dict[str, Any]] = None,
     ):
         super(GaussianHeadViT, self).__init__()
+        if (patch_embedding is None) == (scaffold is None):
+            raise ValueError("Specify exactly one patch_embedding or legacy scaffold configuration")
         self.encoder = DINOv3Encoder(**encoder)
         self.neck = ConvStack(**neck)
         self.gaussian_feat_decoder = ConvStack(**gaussian_feat_decoder)
-        self.patch_embedding = PatchEmbedding(**patch_embedding)
-        self.patch_size = patch_embedding["patch_size"]
-        self.feat_dim = patch_embedding["out_dim"]
+        self._embedding_name = "scaffold" if scaffold is not None else "patch_embedding"
+        embedding = scaffold if scaffold is not None else patch_embedding
+        # Keep the checkpoint's registered module name; do not register aliases.
+        setattr(self, self._embedding_name, PatchEmbedding(**embedding))
+        self.patch_size = embedding["patch_size"]
+        self.feat_dim = embedding["out_dim"]
 
         self.feat_layer_norm = nn.LayerNorm(self.feat_dim)
         self.gaussian_linear = nn.Linear(self.feat_dim, 8)
@@ -88,7 +94,7 @@ class GaussianHeadViT(nn.Module):
         feat, cls_token = self.get_feat(x)
 
         # Patchify the final feature map.
-        patched_feats, patched_centers, (patched_h, patched_w) = self.patch_embedding(feat)
+        patched_feats, patched_centers, (patched_h, patched_w) = getattr(self, self._embedding_name)(feat)
         # patched_feats: [B, C, ph, pw]
         # patched_centers: [B, 2, ph, pw]
         L = patched_h * patched_w
@@ -110,10 +116,10 @@ class ConfidenceGaussianHead(GaussianHeadViT):
     def forward(self, residual: torch.Tensor):
         if min(residual.shape[-2:]) < 16:
             raise ValueError("DINOv3 needs H/W >= 16")
-        features, _ = self.get_feat(residual)
-        patches, centers, _ = self.patch_embedding(features)
+        features, cls_token = self.get_feat(residual)
+        patches, centers, _ = getattr(self, self._embedding_name)(features)
         grid = self.feat_layer_norm(patches.permute(0, 2, 3, 1).contiguous())
-        return self.router(grid, centers.permute(0, 2, 3, 1))
+        return self.router(grid, centers.permute(0, 2, 3, 1), cls_token=cls_token)
 
 
 class GaussianHeadConv(nn.Module):

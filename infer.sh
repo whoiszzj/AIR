@@ -4,19 +4,22 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
-CHECKPOINT="${CHECKPOINT:-workspace/confidence_v1/checkpoints/step_00120000.ckpt}"
+CHECKPOINT="${CHECKPOINT:-workspace/phase3/checkpoints/step_00050000.ckpt}"
 IMAGE="${IMAGE:-data/0844x2.png}"
 OUTPUT="${OUTPUT:-output}"
 CONDA_ENV="${CONDA_ENV:-AIR}"
 USE_CONDA="${USE_CONDA:-1}"
 
+MODE_ARGS=()
+
 usage() {
-    echo "Usage: $0 [--checkpoint PATH] [--image PATH] [--output DIR] [--no-conda]"
+    echo "Usage: $0 [--checkpoint PATH] [--image PATH] [--output DIR] [--threshold TAU | --soft] [--no-conda]"
     echo
     echo "Defaults:"
     echo "  --checkpoint ${CHECKPOINT}"
     echo "  --image      ${IMAGE}"
     echo "  --output     ${OUTPUT}"
+    echo "  --threshold  0 (hard selection, raw RGB)"
     echo
     echo "Environment overrides:"
     echo "  CONDA_ENV=<env>   Conda environment name, default: AIR"
@@ -37,6 +40,14 @@ while [[ $# -gt 0 ]]; do
             OUTPUT="$2"
             shift 2
             ;;
+        --threshold)
+            MODE_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --soft)
+            MODE_ARGS+=("$1")
+            shift
+            ;;
         --no-conda)
             USE_CONDA=0
             shift
@@ -53,14 +64,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+RUN=(python)
 if [[ "${USE_CONDA}" == "1" ]] && command -v conda >/dev/null 2>&1; then
-    conda run -n "${CONDA_ENV}" python test/infer.py \
-        --checkpoint "${CHECKPOINT}" \
-        --image "${IMAGE}" \
-        --output "${OUTPUT}"
-else
-    python test/infer.py \
-        --checkpoint "${CHECKPOINT}" \
-        --image "${IMAGE}" \
-        --output "${OUTPUT}"
+    RUN=(conda run -n "${CONDA_ENV}" python)
 fi
+exec "${RUN[@]}" test/infer.py --checkpoint "$CHECKPOINT" --image "$IMAGE" --output "$OUTPUT" "${MODE_ARGS[@]}"

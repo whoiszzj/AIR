@@ -22,6 +22,7 @@ try:
 except Exception:
     pass
 
+from train.readable_index import load_readable_items
 from train.utils import get_image_files, read_image
 
 
@@ -35,6 +36,12 @@ class TrainImageDataset(Dataset):
 
         # Only support fixed-size policy via image_sizes (random pick per batch)
         self.image_sizes = data_config.get('image_sizes', None)
+
+        indexed = load_readable_items(data_config)
+        if indexed is not None:
+            self.dataset_weights = {d['name']: float(d.get('weight', 1.0)) for d in data_config['datasets']}
+            self.items = indexed
+            return
 
         # Flatten items and record per-dataset sampling weights
         items: List[Dict[str, Any]] = []
@@ -79,6 +86,7 @@ class ValidImageDataset(Dataset):
     def __init__(self, data_config: Dict[str, Any]):
         super().__init__()
         self.data_config = data_config
+        indexed = load_readable_items(data_config)
         if data_config.get("manifest"):
             manifest = json.loads(Path(data_config["manifest"]).read_text())
             payload = {key: value for key, value in manifest.items() if key != "sha256"}
@@ -89,6 +97,10 @@ class ValidImageDataset(Dataset):
             self.items = manifest["items"]
             if len(self.items) != int(data_config["max_valid_num"]):
                 raise ValueError("Validation manifest image count mismatch")
+            if indexed is not None:
+                allowed = {(item['dataset'], item['file_path']) for item in indexed}
+                if any((item['dataset'], item['file_path']) not in allowed for item in self.items):
+                    raise ValueError("Frozen validation manifest contains an image outside the pinned readable index")
             return
         self.accept_image_format = data_config.get('accept_image_format', None)
         self.area_range = data_config.get('area_range', [160000, 640000])
@@ -101,7 +113,8 @@ class ValidImageDataset(Dataset):
         max_valid_num = int(data_config.get('max_valid_num', -1))
         for dataset in data_config['datasets']:
             name = dataset['name']
-            files = get_image_files(dataset['path'], recursive=True, accept_image_format=self.accept_image_format)
+            files = ([item['file_path'] for item in indexed if item['dataset'] == name] if indexed is not None else
+                     get_image_files(dataset['path'], recursive=True, accept_image_format=self.accept_image_format))
             try:
                 files = sorted(list(files))
             except Exception:
@@ -140,9 +153,9 @@ class ValidImageDataset(Dataset):
         }
 
 
-def _decide_batch_hw_fixed(area_range: List[int], aspect_ratio_range: List[float], rng: random.Random) -> Tuple[int, int]:
-    area = random.uniform(*area_range)
-    aspect_ratio = random.uniform(*aspect_ratio_range)
+def _decide_batch_hw_fixed(area_range: List[int], aspect_ratio_range: List[float], rng=random) -> Tuple[int, int]:
+    area = rng.uniform(*area_range)
+    aspect_ratio = rng.uniform(*aspect_ratio_range)
     width, height = int((area * aspect_ratio) ** 0.5), int((area / aspect_ratio) ** 0.5)
     return width, height
 
@@ -215,7 +228,7 @@ class TrainCollate:
         rng_py = random.Random(seed)
         rng_np = np.random.default_rng(seed)
 
-        width, height = _decide_batch_hw_fixed(self.area_range, self.aspect_ratio_range, rng_py)  # type: ignore[arg-type]
+        width, height = _decide_batch_hw_fixed(self.area_range, self.aspect_ratio_range)
 
         imgs: List[np.ndarray] = []
         for item in batch:

@@ -15,7 +15,6 @@ from io_utils import _prepare_image_tensor
 from metrics import (
     _build_stage_info,
     _compute_lpips,
-    _extract_quant_metrics,
     _to_float_list,
 )
 from visualization import _extract_xys, _save_outputs
@@ -36,12 +35,18 @@ def _run_timed_inference(
     model: AIRNet,
     image_tensor: torch.Tensor,
     max_stage: int,
+    threshold: float | None,
     num_repeats: int = 10,
 ) -> Dict[str, Any]:
     """Run model inference repeatedly and return outputs from the last timed run."""
+    def predict():
+        if threshold is None:
+            return model(image_tensor, stage=max_stage, render_unweighted=False)
+        return model.forward_hard(image_tensor, stage=max_stage, threshold=threshold)
+
     _torch_synchronize_if_needed()
     with torch.inference_mode():
-        _ = model(image_tensor, stage=max_stage)
+        predict()
 
     times_ms: List[float] = []
     outputs: Dict[str, Any] = {}
@@ -49,7 +54,7 @@ def _run_timed_inference(
         _torch_synchronize_if_needed()
         t0 = time.perf_counter()
         with torch.inference_mode():
-            outputs = model(image_tensor, stage=max_stage)
+            outputs = predict()
         _torch_synchronize_if_needed()
         times_ms.append((time.perf_counter() - t0) * 1000.0)
 
@@ -67,23 +72,18 @@ def _infer_single_image(
     save_dir: Path,
     device: torch.device,
     max_stage: int,
+    threshold: float | None,
     lpips_metric: Optional[torch.nn.Module] = None,
 ) -> Dict[str, Any]:
     """Process one image and save all visualizations and metrics."""
     image_tensor = _prepare_image_tensor(str(image_path), device)
-    outputs = _run_timed_inference(model, image_tensor, max_stage=max_stage)
+    outputs = _run_timed_inference(model, image_tensor, max_stage, threshold)
 
     stage_results = outputs.get("stage_results", [])
     if len(stage_results) == 0:
         raise RuntimeError("Model returned empty 'stage_results' in inference.")
 
     imgs_per_stage = [stage_result["image"].clamp(0.0, 1.0) for stage_result in stage_results]
-    quant_image = outputs.get("quant_image", None)
-    quant_image_np: Optional[np.ndarray] = None
-    if isinstance(quant_image, torch.Tensor):
-        quant_image_clamped = quant_image.clamp(0.0, 1.0)
-        quant_image_np = (quant_image_clamped.detach().cpu().numpy()[0].transpose(1, 2, 0) * 255).astype(np.uint8)
-
     with torch.no_grad():
         psnr_per_stage = [
             float(compute_psnr(img, image_tensor).detach().cpu().numpy()[0])
@@ -105,7 +105,6 @@ def _infer_single_image(
         ]
         gaussian_num = _to_float(outputs.get("gaussian_num", None))
         router_usage = _to_float(outputs.get("router_usage", None))
-        quant_metrics = _extract_quant_metrics(outputs, image_tensor, lpips_metric=lpips_metric)
 
     img_np = (image_tensor.detach().cpu().numpy()[0].transpose(1, 2, 0) * 255).astype(np.uint8)
     stage_imgs_np = [
@@ -160,16 +159,33 @@ def _infer_single_image(
 
     info = {
         "image_name": image_path.name,
+        "mode": "soft" if threshold is None else "hard_raw",
+        "threshold": threshold,
         "resolution": f"{width} * {height}",
         "stage": stage_info,
         "gaussians_num": int(gnum_val),
         "G_res": round(float(g_res), 3),
         "router_usage": round(float(router_usage_val), 3),
     }
+    quantized = outputs.get("quant_image")
+    quantized_np = None
+    if quantized is not None:
+        quantized = quantized.clamp(0, 1)
+        # Supplementary protocol: uncoded symbols, one mask bit per candidate
+        # and two FP32 range adjustments per channel, shared by all retained rows.
+        widths = torch.cat([q.bits_per_channel for q in model.gaussian_codec.range_quantizers()])
+        mask_bits = sum(stage.candidate_count for stage in outputs["confidence_stages"])
+        bits = gnum_val * int(widths.sum()) + mask_bits + 2 * 32 * widths.numel()
+        info["quantized"] = {
+            "psnr": _round_float(compute_psnr(quantized, image_tensor), 5),
+            "ms-ssim": _round_float(ms_ssim(quantized, image_tensor, data_range=1.0), 6),
+            "bpp_before_entropy_coding": round(bits / (height * width), 6),
+        }
+        if lpips_metric is not None:
+            with torch.no_grad():
+                info["quantized"]["lpips"] = _round_float(_compute_lpips(lpips_metric, quantized, image_tensor), 5)
+        quantized_np = (quantized[0].permute(1, 2, 0) * 255).round().byte().cpu().numpy()
     info.update(outputs["timing"])
-    if isinstance(quant_metrics, dict) and len(quant_metrics) > 0:
-        info.update(quant_metrics)
-
     _save_outputs(
         save_dir=save_dir,
         image_np=img_np,
@@ -177,8 +193,8 @@ def _infer_single_image(
         error_maps_color=np.array(error_maps_color, dtype=np.uint8),
         mse_error_maps_color=mse_error_maps_color_arr,
         ssim_error_maps_color=ssim_error_maps_color_arr,
-        quant_image_np=quant_image_np,
         xys=_extract_xys(outputs),
+        quantized_np=quantized_np,
         info=info,
     )
     return info

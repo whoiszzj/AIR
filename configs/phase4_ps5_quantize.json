@@ -1,0 +1,9 @@
+{
+  "extends": "phase4_quantization_common.json",
+  "initialization": {"parent_step": 50000},
+  "model": {
+    "gaussian_head_config": {"scaffold": {"patch_size": 5}}
+  },
+  "training": {"end_step": 40000},
+  "quantization": {"shared_only_steps": 10000}
+}

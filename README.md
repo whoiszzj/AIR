@@ -1,289 +1,115 @@
 # AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting
 
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Paper](https://img.shields.io/badge/Paper-AIR-b31b1b.svg)](https://arxiv.org/abs/2605.20820)
+[Paper](https://arxiv.org/abs/2605.20820) · [Inference](#inference) · [Training](#training) · [Training recipes](configs/README.md) · [License](LICENSE)
 
-This repository contains the official implementation of **AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting**.
+**Zhaojie Zeng, Yuesong Wang, Yawei Luo, Tao Guan**
 
-AIR addresses image reconstruction with 2D Gaussian splatting. It predicts a compact Gaussian representation in a single feed-forward pass, avoiding the costly per-image iterative optimization used by previous Gaussian-based image representation methods.
+AIR represents an image as a set of 2D Gaussians in four feed-forward stages. The first predictor sees the input image. Each subsequent predictor sees the difference between the input and the reconstruction so far. It adds Gaussians to correct that error while keeping the earlier Gaussians fixed.
 
-The main contributions are:
+![AIR predicts Gaussian attributes and confidence from each residual. Training uses weighted and raw colors. Inference selects candidates by confidence.](assets/pipeline.png)
 
-- A self-supervised feed-forward framework for amortized 2D Gaussian image reconstruction.
-- Progressive residual prediction with learned confidence and local window attention.
-- The single `confidence_v1` training recipe: live confidence-weighted RGB, a same-geometry unweighted RGB auxiliary loss, and a count penalty.
+Each stage predicts one candidate per patch. During training, confidence weights each candidate's color so that the reconstruction loss can supervise both attributes and confidence. An auxiliary render supervises the raw colors. Fine-tuning adds a second branch that selects candidates before rendering and computes its own residuals.
 
-For a complete understanding of the method, please refer to our paper: **AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting**. [TODO: add paper/arXiv link]
+At inference, AIR keeps candidates with confidence **at least τ** and renders their raw colors. Change τ to adjust the Gaussian count with the same checkpoint. For example, raising τ from 0 to 0.5 on Kodak with the 5 × 5 model reduces the mean count from 63,450 to 51,600 at a cost of 0.14 dB.
 
-## Overview
+## Paper results
 
-The pipeline progressively reconstructs an image from an empty canvas. At each stage, AIR predicts Gaussian increments from the current residual, predicts confidence-weighted primitives, and accumulates the activated Gaussians into the final representation.
+Mean results for the floating-point models on Kodak (24 images) and DIV2K X2 validation (100 images). PS7 and PS5 use 7 × 7 and 5 × 5 patches, respectively, in all four stages.
 
-<div align="center">
-  <img src="./assets/pipeline.png" alt="AIR pipeline" />
-</div>
-<sub>
-<strong>Overview of AIR.</strong> Each head consumes the live residual of the confidence-weighted cumulative render. Training keeps all candidate rows; inference can physically prune candidates by confidence. The unweighted RGB auxiliary render reuses the same predictions and geometry.
-</sub>
+| Dataset | Model | τ | Gaussians (k) | PSNR (dB) | MS-SSIM | Time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Kodak | PS7 | 0 | 32.56 | 31.61 | 0.9810 | 0.141 |
+| Kodak | PS7 | 0.5 | 27.68 | 31.55 | 0.9801 | 0.141 |
+| Kodak | PS5 | 0 | 63.45 | **33.81** | **0.9901** | 0.141 |
+| Kodak | PS5 | 0.5 | 51.60 | 33.67 | 0.9891 | 0.141 |
+| DIV2K X2 | PS7 | 0 | 58.11 | 31.63 | 0.9874 | 0.274 |
+| DIV2K X2 | PS7 | 0.5 | 47.12 | 31.56 | 0.9868 | 0.275 |
+| DIV2K X2 | PS5 | 0 | 113.72 | **33.60** | **0.9930** | 0.277 |
+| DIV2K X2 | PS5 | 0.5 | 85.63 | 33.45 | 0.9923 | 0.276 |
 
-## Quick Start
+The paper measures synchronized wall-clock time on one RTX 4080 in FP32, one image at a time. Timing covers prediction, selection, rendering and residual updates. It excludes model loading, image I/O, input transfer and evaluation metrics.
 
-### Repository Structure
+## Installation
 
-```bash
-.
-├── configs                 # Training configuration files
-├── model                   # AIRNet, Gaussian heads, quantization, rendering utilities
-├── train                   # PyTorch Lightning training pipeline
-├── test                    # Inference, metrics, visualization, and I/O helpers
-├── submodules              # Local dependencies: gsplat and fused-ssim
-├── train.sh                # Example training command
-├── train_slurm.sh            # SLURM multi-node DDP training template
-├── infer.sh                # Example inference command
-└── requirements.txt        # Python dependencies
-```
-
-### Setup
-
-Clone the repository and create the conda environment:
+Use Linux, an NVIDIA GPU, a CUDA toolkit with `nvcc` matching the PyTorch build, and a C++ compiler. Run the commands from the repository root. The local CUDA extensions need PyTorch during installation.
 
 ```bash
 git clone https://github.com/whoiszzj/AIR.git
 cd AIR
-conda create -n AIR python=3.12
+conda create -n AIR python=3.12 -y
 conda activate AIR
-pip install -r requirements.txt
-mkdir -p checkpoints data output workspace
+python -m pip install setuptools wheel ninja
+python -m pip install torch==2.10.0 torchvision==0.25.0
+python -m pip install --no-build-isolation -r requirements.txt
 ```
 
-### Data & Checkpoints
-
-Prepare your image dataset and checkpoints:
+AIR uses the bundled [gsplat](submodules/gsplat) renderer and [fused-ssim](submodules/fused-ssim). If the environment already contains another build, rebuild both from this checkout before starting a run.
 
 ```bash
-./data  # demo datasets
-├── kodak
-│   ├── kodim01.png
-│   ├── kodim02.png
-│   └── kodim03.png
-└── 0844x2.png
-
-./checkpoints
-└── dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth
+python -m pip install --no-build-isolation --no-deps --force-reinstall ./submodules/gsplat ./submodules/fused-ssim
 ```
 
-The current model uses native `confidence_v1` checkpoints produced by this training entrypoint. Older reconstruction checkpoints have a different head layout and are not silently partially loaded. Keep the verified gsplat package installed in the active environment; production training checks its build identity and source inventory without running GPU prechecks.
+## Inference
 
-## Run a Simple Demo
-
-Run inference on a single image with the default script:
+Use a trusted AIR checkpoint containing `model_config` and model weights. The examples use the PS5 checkpoint produced by Phase 3 below. Model weights are separate from this code checkout. DINOv3 pretraining weights alone cannot reconstruct images.
 
 ```bash
-bash infer.sh
+CKPT=workspace/phase3/checkpoints/step_00050000.ckpt
+
+# Single image, all candidates retained
+bash infer.sh --checkpoint "$CKPT" --image data/0844x2.png --threshold 0
+
+# Directory, prune candidates below 0.5
+bash infer.sh --checkpoint "$CKPT" --image data/kodak --threshold 0.5 --output output/ps5
+
+# Inspect the confidence-weighted training branch
+python test/infer.py --checkpoint "$CKPT" --image data/0844x2.png --soft --output output/soft
 ```
 
-The default inference script expects:
+The default is `--threshold 0`. Use a value in [0, 1] for hard selection or pass `--soft` on its own. At τ = 0 the model keeps all candidates with their raw colors. Soft rendering multiplies the colors by confidence, so the two modes can produce different images. Use `--no-conda` with the shell script to run the active Python interpreter.
 
-```bash
-CHECKPOINT=workspace/confidence_v1/checkpoints/step_00120000.ckpt
-IMAGE=data/0844x2.png
-OUTPUT=output
-```
+Each image gets a directory with stage renders, error maps, Gaussian positions and `info.json`. The JSON records the reconstruction metrics, actual Gaussian counts and timing over ten runs after one warm-up. Directory input also produces `summary.json`. The bundled Kodak images are a small demo subset. Use images with both dimensions above 160 pixels for five-scale MS-SSIM. The optional LPIPS metric may download VGG weights on first use.
 
-You can also call the Python entrypoint directly:
-
-```bash
-python test/infer.py \
-  --checkpoint workspace/confidence_v1/checkpoints/step_00120000.ckpt \
-  --image data/0844x2.png \
-  --output output
-```
-
-The `--image` argument accepts either a single image file or a directory containing supported image formats (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.tif`, `.tiff`, `.webp`).
-
-The output structure for a single image is:
-
-```bash
-./output
-└── 0844x2
-    ├── info.json
-    ├── image.jpg
-    ├── render_stage_*.jpg
-    ├── error_stage_*.png
-    ├── mse_error_stage_*.png
-    ├── ssim_error_stage_*.png
-    ├── image_points.png
-    ├── position_density.png
-    └── position_density.npy
-```
-
-The `info.json` file records reconstruction metrics, Gaussian counts and timings. `confidence_v1` does not enable quantization.
-Note that the inference script runs the same image 10 times for timing. For practical use, you can comment out that timing block to improve per-image processing speed. You can also disable unnecessary visualization outputs.
-
-## Test on Your Own Dataset
-
-1. Put images into a directory, for example:
-
-```bash
-./data/my_images
-├── image_001.png
-├── image_002.png
-└── image_003.png
-```
-
-2. Run batch inference:
-
-```bash
-python test/infer.py \
-  --checkpoint workspace/confidence_v1/checkpoints/step_00120000.ckpt \
-  --image data/my_images \
-  --output output
-```
-
-3. Results will be saved as:
-
-```bash
-./output
-└── my_images
-    ├── summary.json
-    ├── image_001
-    │   ├── info.json
-    │   ├── image.jpg
-    │   └── render_stage_*.jpg
-    ├── image_002
-    └── image_003
-```
+With a Phase 4 checkpoint, hard inference also writes `render_quantized.png` and a `quantized` metrics block with PSNR, MS-SSIM and estimated bits per pixel before entropy coding. The intermediate stages still use floating-point residuals. Only the final set of retained Gaussians is quantized.
 
 ## Training
 
-### Configuration
-
-The production configuration is `configs/train_config.json`.
-
-Before training, update dataset paths in the selected config file:
-
-```json
-{
-  "train_data": {
-    "datasets": [
-      {
-        "name": "[TODO: dataset name]",
-        "path": "[TODO: path to training images]",
-        "weight": 1.0,
-        "label_type": "normal"
-      }
-    ]
-  },
-  "valid_data": {
-    "datasets": [
-      {
-        "name": "[TODO: validation dataset name]",
-        "path": "[TODO: path to validation images]",
-        "weight": 1.0,
-        "label_type": "normal"
-      }
-    ]
-  }
-}
-```
-
-### Start Training
-
-Run the provided training script:
+The [configuration guide](configs/README.md) covers local data preparation, all phase commands, resource settings and checkpoint recovery. You can inspect a recipe with just Python, before installing CUDA dependencies or preparing data.
 
 ```bash
-bash train.sh
+bash train.sh --config configs/phase3_ps5_adapt.json --describe
 ```
 
-The default recipe uses four progressive heads, confidence initialized to 0.9 and reset to 0.9 after each full-head clone, count weight 0.005 (head age 2k→8k), and unweighted RGB auxiliary weight 0.25 (head age 0→2k). There is no binary penalty or teacher optimization. Heads activate after the 30k/50k/70k validations, immediately before the next update. AdamW and the epoch-based SequentialLR are unchanged. Defaults are FP32, batch 5 per GPU, no accumulation, seed 114514, and 12×10,000 updates.
+| Phase | Recipe | Starting point | Updates |
+| --- | --- | --- | ---: |
+| 1 | [PS7 pretraining](configs/phase1_ps7_pretrain.json) | DINOv3 ViT-B/16, progressive Soft training | 110k in the paper, 120k configured limit |
+| 2 | [PS7 fine-tuning](configs/phase2_ps7_soft_hard.json) | Continue Phase 1 at 110k, add hard selection | 30k to reach 140k |
+| 3 | [PS5 adaptation](configs/phase3_ps5_adapt.json) | Resize the four PS7 patch kernels and restart AdamW | 50k |
+| 4 | [PS5 quantization](configs/phase4_ps5_quantize.json) | Phase 3 at 50k, calibrate on training images | 10k shared ranges, then 30k with ranges frozen |
+| 4 | [PS7 quantization](configs/phase4_ps7_quantize.json) | Alternative starting from Phase 2 at 140k | 30k joint updates |
 
-```bash
-python train/train_airnet_pl.py \
-  --config configs/train_config.json \
-  --workspace workspace/confidence_v1 \
-  --batch_size_forward 5 \
-  --enable_mixed_precision False \
-  --max_epochs 12 --num_iterations 10000 --seed 114514
-```
-
-Resume in the same workspace by adding:
-
-```bash
---checkpoint workspace/confidence_v1/checkpoints/step_00010000.ckpt
-```
-
-This restores the complete model, AdamW, scheduler, loops and per-rank RNG. The checkpoint `.sha256` file, model version, training recipe, data identities, sources and installed native library are checked; legacy weights-only files are not treated as resumable training state.
-
-For multi-node training on a SLURM cluster, we also provide `train_slurm.sh` as a DDP launch template:
-
-```bash
-sbatch train_slurm.sh
-```
-
-Before submitting the job, update the `TODO` fields in `train_slurm.sh`, including the partition, project path, conda environment, config file, workspace, and checkpoint path.
-
-### Checkpoints and Logs
-
-Training outputs are saved under the selected workspace:
-
-```bash
-./workspace/confidence_v1
-├── config.json
-├── validation_manifest.json
-├── checkpoints
-│   ├── step_00010000.ckpt
-│   ├── step_00010000.ckpt.sha256
-│   └── ...
-└── tensorboard_logs
-```
-
-Launch TensorBoard with:
-
-```bash
-tensorboard --logdir workspace/confidence_v1/tensorboard_logs
-```
-
-## Train Your Own Checkpoints
-
-1. Set training and validation dataset paths in `configs/train_config.json`.
-2. Place the original pretrained DINOv3 encoder weights under `checkpoints/`.
-3. Run `train.sh` or customize the SLURM template; no preliminary training stage is needed.
-4. Use a native `confidence_v1` checkpoint with `test/infer.py`.
-
-## Acknowledgments
-
-This work is supported by the Natural Science Foundation of China under Grant 62302174. The computation is completed in the HPC Platform of Huazhong University of Science and Technology. We also thank Farsee2 Technology Ltd for providing devices to support the validation of our method.
-
-Thanks to the following open-source projects and libraries:
-
-1. [GaussianImage](https://github.com/Xinjie-Q/GaussianImage)
-2. [Instant-GI](https://github.com/whoiszzj/Instant-GI.git)
-3. [Image-GS](https://github.com/NYU-ICL/image-gs.git)
-4. [gsplat](https://github.com/nerfstudio-project/gsplat)
-5. [DINOv3](https://github.com/facebookresearch/dinov3)
-6. [PyTorch-Lightning](https://github.com/Lightning-AI/pytorch-lightning)
-7. [Torch-KDTree](https://github.com/thomgrand/torch_kdtree.git)
+The paper uses ImageNet and four A100 GPUs. Local runs build their own image indices, validation manifest and checkpoint history. Keep each phase in its own workspace. Use `--init-from` to start the next phase and `--resume` to continue an interrupted phase.
 
 ## Citation
 
-If you find this work useful or relevant to your research, please cite:
-
 ```bibtex
 @misc{zeng2026airamortizedimagereconstruction,
-      title={AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting}, 
-      author={Zhaojie Zeng and Yuesong Wang and Yawei Luo and Tao Guan},
-      year={2026},
-      eprint={2605.20820},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2605.20820}, 
+  title={AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting},
+  author={Zhaojie Zeng and Yuesong Wang and Yawei Luo and Tao Guan},
+  year={2026},
+  eprint={2605.20820},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  url={https://arxiv.org/abs/2605.20820}
 }
 ```
 
+## Acknowledgments
+
+This work is supported by the Natural Science Foundation of China under Grant 62302174. We thank the HPC Platform of Huazhong University of Science and Technology for computing resources and Farsee2 Technology Ltd for providing devices for validation.
+
+We build on [GaussianImage](https://github.com/Xinjie-Q/GaussianImage), [Instant-GI](https://github.com/whoiszzj/Instant-GI), [Image-GS](https://github.com/NYU-ICL/image-gs), [gsplat](https://github.com/nerfstudio-project/gsplat), [DINOv3](https://github.com/facebookresearch/dinov3), [PyTorch Lightning](https://github.com/Lightning-AI/pytorch-lightning) and [Torch-KDTree](https://github.com/thomgrand/torch_kdtree).
+
 ## License
 
-This project is released under the [MIT License](./LICENSE).
-
-## BUG?
-
-This library is under active development, and there may be bugs or incomplete documentation. If you encounter any issues, please feel free to open an issue or submit a pull request.
+AIR is released under the [MIT License](LICENSE). See the notices in the bundled third-party source directories for their respective licenses.

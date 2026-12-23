@@ -5,9 +5,6 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
-from pytorch_msssim import ms_ssim
-
-from train.utils import compute_psnr
 
 from format import _round_float, _round_stage_info, _to_float, _write_json
 
@@ -92,65 +89,6 @@ def _build_stage_info(
     if isinstance(mean_mse_error_values, list) and len(mean_mse_error_values) > 0:
         stage_info["mean_mse_error"] = mean_mse_error_values[:stage_count]
     return _round_stage_info(stage_info)
-
-
-# Extract quantization-related metrics from inference outputs when available.
-def _extract_quant_metrics(
-    outputs: Dict[str, Any],
-    image_tensor: torch.Tensor,
-    lpips_metric: Optional[torch.nn.Module] = None,
-) -> Dict[str, Any]:
-    """Extract quantization evaluation metrics from model outputs."""
-    quant_image = outputs.get("quant_image", None)
-    if quant_image is None:
-        return {}
-
-    quant_img = quant_image.clamp(0.0, 1.0)
-    with torch.no_grad():
-        quant_psnr = float(compute_psnr(quant_img, image_tensor).detach().cpu().numpy()[0])
-        quant_msssim = float(np.asarray(ms_ssim(quant_img, image_tensor, data_range=1.0).detach().cpu().numpy()).reshape(-1)[0])
-        quant_lpips = _compute_lpips(lpips_metric, quant_img, image_tensor)
-
-    unit_bit = outputs.get("quant_unit_bit", None)
-    total_bits = outputs.get("quant_total_bits", None)
-    bpp = outputs.get("quant_bpp", None)
-
-    quant_bits: Dict[str, Any] = {}
-    if isinstance(unit_bit, torch.Tensor) and unit_bit.numel() > 0:
-        ub = unit_bit.detach().cpu().to(torch.long).reshape(-1, 4)[0].tolist()
-        quant_bits = {
-            "pos_bits": int(ub[0]),
-            "scale_bits": int(ub[1]),
-            "rot_bits": int(ub[2]),
-            "color_bits": int(ub[3]),
-            "total_bits": int(sum(ub)),
-        }
-    elif isinstance(total_bits, torch.Tensor) and total_bits.numel() > 0:
-        total_bits_val = _to_float(total_bits)
-        if total_bits_val is not None:
-            quant_bits["total_bits"] = float(total_bits_val)
-
-    quant_bpp = _to_float(bpp)
-
-    bits_per_gaussian: Optional[float] = None
-    if "total_bits" in quant_bits:
-        gnum = _to_float(outputs.get("gaussian_num", None))
-        if gnum is not None and gnum > 0:
-            bits_per_gaussian = float(quant_bits["total_bits"]) / gnum
-
-    out: Dict[str, Any] = {
-        "quant_psnr": _round_float(quant_psnr, 3),
-        "quant_ms-ssim": _round_float(quant_msssim, 5),
-    }
-    if quant_lpips is not None:
-        out["quant_lpips"] = _round_float(quant_lpips, 5)
-    if len(quant_bits) > 0:
-        out["quant_bits"] = quant_bits
-    if quant_bpp is not None:
-        out["quant_bpp"] = _round_float(quant_bpp, 3)
-    if bits_per_gaussian is not None:
-        out["quant_bits_per_gaussian"] = _round_float(bits_per_gaussian, 3)
-    return out
 
 
 # Average nested numeric metrics across multiple images in batch mode.
@@ -327,11 +265,6 @@ def _save_batch_summary(
     for key in (
         "G_res",
         "router_usage",
-        "quant_psnr",
-        "quant_ms-ssim",
-        "quant_lpips",
-        "quant_bpp",
-        "quant_bits_per_gaussian",
         "inference_time_ms_mean",
         "inference_time_ms_min",
     ):
@@ -346,6 +279,7 @@ def _save_batch_summary(
 
     summary = {
         "input_dir": str(input_dir.resolve()),
+        "mode": infos[0]["mode"],
         "num_images": len(image_paths),
         "mean_info": mean_info,
     }

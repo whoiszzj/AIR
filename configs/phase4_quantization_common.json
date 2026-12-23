@@ -1,0 +1,36 @@
+{
+  "extends": "common.json",
+  "initialization": {"mode": "nn_only", "policy": "quantization_warmstart_v1"},
+  "model": {
+    "init_pretrained": false,
+    "quantize": true,
+    "quantization_bits": {"xy": [8, 8], "scaling": [7, 7], "rotation": [7], "YCrCb": [8, 4, 4]}
+  },
+  "optimizer": {
+    "params": [
+      {"params": {"include": ["*"], "exclude": ["*backbone.*", "gaussian_codec.*"]}, "lr": 0.0000125},
+      {"params": {"include": ["*backbone.*"]}, "lr": 0.00000125},
+      {"params": {"include": ["gaussian_codec.*"]}, "lr": 0.0001}
+    ]
+  },
+  "lr_scheduler": {"type": "StepLR", "params": {"step_size": 5, "gamma": 0.5}},
+  "training": {
+    "start_step": 0,
+    "end_step": 30000,
+    "loss_step_offset": 0,
+    "mode": "soft_hard",
+    "stage_policy": "all",
+    "batch_size": 3,
+    "hard_weight": 1.0,
+    "selection": {
+      "kind": "confidence",
+      "sample": {"lower": 0.0, "upper": 0.5},
+      "eval_threshold": 0.5
+    }
+  },
+  "quantization": {
+    "target": "pruned_hard_raw",
+    "loss": {"rgb": 1.0, "parameters": 1.0},
+    "calibration": {"sample_count": 20000, "seed": 114514, "num_workers": 8, "source": "training_pool", "replacement": false, "statistic": "minmax"}
+  }
+}

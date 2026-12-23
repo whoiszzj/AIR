@@ -1,9 +1,9 @@
 torch==2.10.0
-torchvision
+torchvision==0.25.0
 numpy
 opencv-python
 click
-pytorch-lightning
+pytorch-lightning==2.6.1
 tensorboard
 torchmetrics==1.9.0
 rich
@@ -12,13 +12,10 @@ matplotlib
 tqdm
 gdown
 timm
-constriction
-vector-quantize-pytorch
 pytorch-msssim==1.0.0
 lpips==0.1.4
 git+https://github.com/thomgrand/torch_kdtree.git
-xformers
-pudb
 jaxtyping
+constriction==0.4.2
 ./submodules/gsplat
 ./submodules/fused-ssim

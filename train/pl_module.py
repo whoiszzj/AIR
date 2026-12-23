@@ -1,22 +1,27 @@
 import os
 import json
+from math import ceil
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Sequence
+from time import perf_counter
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import cv2
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 import pytorch_lightning as pl
 import torch.distributed as dist
 from fused_ssim import fused_ssim
 
 from model.airnet import AIRNet
 from train.utils import build_optimizer, build_lr_scheduler, compute_psnr
-from train.losses import ConfidenceRegularization, Ramp, confidence_loss, stage_for_update, STAGE_STARTS
+from train.losses import ConfidenceRegularization, Ramp, stage_for_update, STAGE_STARTS, training_objective, sample_hard_threshold
 from train.checkpoint import VERSION, training_identity, gather_rng, restore_rng
 from train.dataloader import reset_train_iterator
+
+
+def _three_sig(value: float) -> str:
+    return f"{value:#.3g}".rstrip(".")
+
 
 class AIRNetLightningModule(pl.LightningModule):
     """LightningModule wrapping AIRNet for training with logging and custom checkpoints."""
@@ -31,7 +36,8 @@ class AIRNetLightningModule(pl.LightningModule):
         num_vis_images: int = 32,
         seed: Optional[int] = None,
         num_iterations: int = 10000,
-        batch_size_forward: int = 5
+        batch_size_forward: int = 5,
+        initialize_from_config: bool = True
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["config"])  # keep CLI params in ckpt
@@ -45,7 +51,12 @@ class AIRNetLightningModule(pl.LightningModule):
         self.batch_size_forward = int(batch_size_forward)
         
         self.max_stage = self.config["model"]["head_num"] - 1
-        self.cur_stage = 0
+        self.training_config = self.config.get("training", {})
+        self.fixed_heads = self.training_config.get("stage_policy", "progressive") == "all"
+        self.soft_hard = self.training_config.get("mode", "soft") == "soft_hard"
+        self.cur_stage = self.max_stage if self.fixed_heads else 0
+        if self.soft_hard and not self.fixed_heads:
+            raise ValueError("soft/hard requires all mature heads")
         self.stage_starts = tuple(self.config.get("stage_starts", STAGE_STARTS))[:self.max_stage + 1]
         if (len(self.stage_starts) != self.max_stage + 1 or self.stage_starts[0] != 0
                 or any(type(step) is not int for step in self.stage_starts)
@@ -62,7 +73,17 @@ class AIRNetLightningModule(pl.LightningModule):
         self._resume_data_epoch = None
         self._resume_observation = None
         # model
-        self.model = AIRNet(**self.config["model"])  # type: ignore[index]
+        model_options = dict(self.config["model"])
+        if not initialize_from_config or self.config.get("initialization", {}).get("mode", "none") != "none":
+            model_options["init_pretrained"] = False
+        self.model = AIRNet(**model_options)
+        self.quantized_hard = self.model.quantize
+        if self.quantized_hard and (not self.soft_hard or "quantization" not in self.config):
+            raise ValueError("The codec requires the mature Soft+Hard training objective")
+        self._quantization_calibration_proof = None
+        self._shared_only_steps = self.config.get("quantization", {}).get("shared_only_steps")
+        self._shared_lock_sha256 = None
+        self._staged_parameters = None
         
         self.head_num = self.config["model"]["head_num"]
         assert self.head_num == self.max_stage + 1, f"head_num must be equal to max_stage + 1, but got {self.head_num} != {self.max_stage + 1}"
@@ -75,12 +96,36 @@ class AIRNetLightningModule(pl.LightningModule):
 
         self.total_num_steps: int = int(num_iterations) if num_iterations is not None else 0
 
+        self._initialization_proof = None
+        self._last_validated_step = None
+        self._train_eta_anchor: Optional[Tuple[int, float]] = None
         # visualization cache
         self._vis_batches: Optional[List[Dict[str, Any]]] = None
 
 
 
+    def _record(self, name, payload, all_ranks=False):
+        import time
+        if not all_ranks and not self.trainer.is_global_zero:
+            return
+        job = os.environ.get("SLURM_JOB_ID", "local")
+        if all_ranks:
+            path = Path(self.workspace) / "attempts" / f"job_{job}" / f"{name}_rank_{self.global_rank}.jsonl"
+        else:
+            path = Path(self.workspace) / f"{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps({"time": time.time(), "job_id": job,
+                                     "rank": int(self.global_rank), **payload}, allow_nan=False) + "\n")
+
+    def _expected_stage(self, step):
+        return self.max_stage if self.fixed_heads else sum(step > b for b in self.stage_starts[1:])
+
     def update_stage(self):
+        if self.fixed_heads:
+            if self.cur_stage != self.max_stage:
+                raise RuntimeError("Mature-head training must not clone or reset pretrained heads")
+            return
         target = stage_for_update(int(self.global_step), self.stage_starts)
         if target == self.cur_stage:
             return
@@ -92,8 +137,29 @@ class AIRNetLightningModule(pl.LightningModule):
         self.model.clone_next_head(target)
         self.cur_stage = target
 
+    def _quantization_mode(self, completed_steps):
+        if self._shared_only_steps is None:
+            return "joint"
+        return "shared_only" if completed_steps < self._shared_only_steps else "offset_only"
+
     def on_train_batch_start(self, batch, batch_idx):
         self.update_stage()
+        if self._shared_only_steps is not None:
+            train_heads = self._quantization_mode(int(self.global_step)) == "offset_only"
+            if self.model.gaussian_heads.training != train_heads:
+                self.model.gaussian_heads.train(train_heads)
+
+    def optimizer_zero_grad(self, epoch, batch_idx, optimizer):
+        # AdamW must skip inactive parameters, not consume a materialized zero grad.
+        optimizer.zero_grad(set_to_none=True)
+
+    def on_before_optimizer_step(self, optimizer):
+        if self._staged_parameters is not None:
+            shared, other = self._staged_parameters
+            shared_only = self._quantization_mode(int(self.global_step)) == "shared_only"
+            frozen = other if shared_only else shared
+            if any(p.grad is not None for p in frozen) or (shared_only and any(p.grad is None for p in shared)):
+                raise RuntimeError("Quantization stage has gradients on frozen parameters or lost its shared gradients")
 
     def data_epoch(self):
         if self._resume_data_epoch is not None and int(self.global_step) == self._resume_step:
@@ -102,17 +168,13 @@ class AIRNetLightningModule(pl.LightningModule):
 
                 
     def on_train_start(self) -> None:
-        """Rank-0: prepare visualization batches, save GT once, and run initial visualization."""
-        if self.trainer is not None and self.trainer.is_global_zero and self.vis_every > 0:
+        """Check the initialization or own resume before the first training update."""
+        if self.trainer.is_global_zero and self.vis_every > 0:
             try:
-                self.prepare_vis_batches(self.config["valid_data"], 1)  # type: ignore[index]
-            except Exception:
-                raise Exception("Visualization preparation failed")
-            try:
-                # run an initial visualization before any training step (epoch=0, step=0)
+                self.prepare_vis_batches(self.config["valid_data"], 1)
                 self.visualize_epoch_step(epoch=0, epoch_step=0, batch_size_forward=1)
-            except Exception:
-                raise Exception("Initial visualization failed")
+            except Exception as error:
+                raise RuntimeError("Initial visualization failed") from error
         self._identity = self._checkpoint_identity()
         if self._resume_rng is not None:
             restore_rng(self._resume_rng)
@@ -121,13 +183,49 @@ class AIRNetLightningModule(pl.LightningModule):
             if (observation != self._resume_observation or int(self.global_step) != self._resume_step
                     or int(self.current_epoch) != self._resume_data_epoch):
                 raise RuntimeError("Trainer did not restore the complete optimizer, LR, loops and data epoch")
+        initialization = self.config.get("initialization", {})
+        if initialization.get("mode", "none") != "none" and self._initialization_proof is None:
+            raise RuntimeError("External initialization requires its complete verified parent proof")
+        if self._resume_step is None:
+            if int(self.global_step) != 0 or int(self.current_epoch) != 0 or self.trainer.optimizers[0].state:
+                raise RuntimeError("Fresh training must start with empty optimizer state and zero clock")
+        expected_world = self.training_config.get("num_nodes", 1) * self.training_config.get("devices", 1)
+        if int(self.trainer.world_size) != expected_world:
+            raise RuntimeError("Actual training topology differs from the effective configuration")
+        quantization = {}
+        if self.quantized_hard:
+            from train.quantization.calibration import calibrate_quantization
+            scheduler = self.trainer.lr_scheduler_configs[0].scheduler
+            optimizer = self.trainer.optimizers[0]
+            if (not isinstance(optimizer, torch.optim.AdamW) or not isinstance(scheduler, torch.optim.lr_scheduler.StepLR)
+                    or scheduler.last_epoch != int(self.current_epoch)
+                    or scheduler.base_lrs != [group["lr"] for group in self.config["optimizer"]["params"]]
+                    or scheduler.get_last_lr() != [group["lr"] for group in optimizer.param_groups]):
+                raise RuntimeError("Quantization must use the new run's AdamW and local StepLR clock")
+            calibrate_quantization(self)
+            quantization = {"calibration_sha256": self._quantization_calibration_proof["sha256"]}
+            if self._shared_only_steps is not None:
+                from train.quantization.checkpoint import shared_parameter_names
+                named = dict(self.model.named_parameters())
+                shared = set(shared_parameter_names(named))
+                self._staged_parameters = (tuple(named[k] for k in named if k in shared),
+                                           tuple(named[k] for k in named if k not in shared))
+                quantization["quantization_mode"] = self._quantization_mode(int(self.global_step))
+        self._record("startup", {"event": "formal_train_start", "global_step": int(self.global_step),
+                     "epoch": int(self.current_epoch), "patch_size": self.model.patch_size,
+                     "active_stage": self.cur_stage, "optimizer_entries": len(self.trainer.optimizers[0].state),
+                     "lrs": [g["lr"] for g in self.trainer.optimizers[0].param_groups],
+                     "scheduler_last_epoch": self.trainer.lr_scheduler_configs[0].scheduler.last_epoch,
+                     "initialization": self._initialization_proof, "native": self._identity["native"],
+                     **quantization}, all_ranks=True)
+        if self.trainer.is_global_zero:
+            self._train_eta_anchor = None
+            print(f"[Train] patch_size={self.model.patch_size} Hn=loss/PSNR(dB)/SSIM/use(%)", flush=True)
 
     def configure_optimizers(self):
-        """Retain the original AdamW groups and epoch-based SequentialLR."""
+        """One optimizer and an epoch-based scheduler for both phase layouts."""
         optimizer = build_optimizer(self.model, self.config["optimizer"])  # type: ignore[index]
         lr_scheduler = build_lr_scheduler(optimizer, self.config["lr_scheduler"])  # type: ignore[index]
-        # keep a handle for state restore
-        self._lr_scheduler_obj = lr_scheduler
         return {
             "optimizer": optimizer,
             "lr_scheduler": {
@@ -140,41 +238,146 @@ class AIRNetLightningModule(pl.LightningModule):
 
 
     def training_step(self, batch: Dict[str, Any], batch_idx: int) -> torch.Tensor:
-        """Single training step computing loss and logging metrics."""
-        image: torch.Tensor = batch["image"].to(self.device)
-        outputs = self.model(image, stage=self.cur_stage)
+        """One lifecycle for every objective: input → forward → loss → logging."""
+        image = batch["image"].to(self.device)
+        clock = self.training_config.get("loss_step_offset", 0) + int(self.global_step)
+        paths = self._forward_training_paths(image, clock)
+        objective = training_objective(
+            paths, image, ssim_fn=fused_ssim, completed_steps=clock,
+            regularization=self.regularization, stage_starts=self.stage_starts,
+            hard_weight=self.training_config.get("hard_weight", 1.0),
+            quantization_loss=self.config["quantization"]["loss"] if self.quantized_hard else None,
+            shared_only=self._quantization_mode(int(self.global_step)) == "shared_only",
+        )
+        self._log_training_step(image, paths, objective, clock, batch_idx)
+        return objective.total
 
-        objective = confidence_loss(outputs["confidence_stages"], image, ssim_fn=fused_ssim,
-                                    completed_steps=int(self.global_step),
-                                    regularization=self.regularization, stage_starts=self.stage_starts)
-        loss = objective.total
-        loss_stage = {f"loss/rgb_{i}": term for i, term in enumerate(objective.rgb)}
-        loss_stage["loss/aux"] = sum(objective.color_aux)
-        loss_stage["loss/count"] = sum(weight * term for weight, term in zip(objective.weights, objective.count))
-        with torch.no_grad():
-            # metrics for debug
-            should_log = ((self.global_step + 1) % self.log_every == 0)
-            if should_log:
+    def _selection(self, clock, *, evaluation=False):
+        config = self.training_config.get("selection", {})
+        if evaluation:
+            return config.get("eval_threshold", 0.5)
+        return sample_hard_threshold(clock, self.seed_value, **config.get("sample", {}))
 
-                self.log("train/G-Res", outputs['gaussian_num'].mean()/(image.shape[2]*image.shape[3]), on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
-                self.log("train/RUsage", outputs['router_usage'].mean(), on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
-                
-                self.log("loss/total", loss, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
-                
-                for k, v in loss_stage.items():
-                    self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
-                psnr_stage = {}
-                for i, stage_outputs in enumerate(outputs["stage_results"]):
-                    psnr_stage[f"train/psnr_{i}"] = compute_psnr(stage_outputs["image"], image).mean()
-                    self.log(f"train/conf_mean_{i}", stage_outputs["confidence"].mean(),
-                             on_step=True, on_epoch=False, sync_dist=True, prog_bar=True)
-                        
-                for k, v in psnr_stage.items():
-                    self.log(k, v, on_step=True, on_epoch=True, sync_dist=True, prog_bar=True)
+    def _forward_training_paths(self, image, clock):
+        if self.soft_hard:
+            return self.model.forward_soft_hard(image, self.cur_stage, self._selection(clock),
+                                                quantization_mode=self._quantization_mode(int(self.global_step)))
+        return {"soft": self.model(image, self.cur_stage)}
 
-        return loss
-    
+    def _training_eta(self, completed_steps: int, end_step: int) -> str:
+        """Estimate wall time from sampled steps in this attempt, not from the parent clock."""
+        now = perf_counter()
+        if self._train_eta_anchor is None:
+            self._train_eta_anchor = (completed_steps, now)
+            return "--"
+        first_step, first_time = self._train_eta_anchor
+        observed_steps = completed_steps - first_step
+        if observed_steps <= 0:
+            return "--"
+        seconds = ceil((now - first_time) / observed_steps * max(0, end_step - completed_steps))
+        hours, seconds = divmod(seconds, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    @torch.no_grad()
+    def _log_training_step(self, image, paths, objective, clock, batch_idx):
+        """All batches feed epoch means; sampled step logs have one field contract.
+
+        Epoch-only Lightning reductions happen at epoch end. Step metrics share
+        one packed reduction at first/every-log_every update, never one NCCL
+        collective per field per training batch. JSON is explicitly pre-backward.
+        """
+        soft = paths["soft"]
+        metrics = {"loss/total": objective.total, "loss/rgb": sum(objective.soft.rgb),
+                   "loss/aux": sum(objective.soft.color_aux),
+                   "loss/count": sum(w * value for w, value in zip(objective.soft.weights, objective.soft.count)),
+                   "train/G-Res": soft["gaussian_num"].mean() / (image.shape[2] * image.shape[3]),
+                   "train/RUsage": soft["router_usage"].mean(),
+                   "train/soft_points": soft["gaussian_num"].mean()}
+        branches = [("soft", "", objective.soft.rgb, objective.soft.ssim, 1.0)]
+        if "hard" in paths:
+            hard = paths["hard"]
+            weight = self.training_config.get("hard_weight", 1.0)
+            branches.append(("hard", "hard_", objective.hard_rgb, objective.hard_ssim, weight))
+            metrics.update({"loss/hard_rgb": weight * sum(objective.hard_rgb),
+                            "train/hard_points": hard["gaussian_num"].mean(),
+                            "train/hard_RUsage": hard["router_usage"].mean()})
+            metrics["train/tau"] = image.new_tensor(paths["threshold"])
+            if self.quantized_hard:
+                metrics.update({"loss/quant_rgb": objective.quant_rgb, "loss/quant_parameters": objective.quant_parameters,
+                                "train/quant_psnr": compute_psnr(hard["quant_image"], image).mean(),
+                                "train/quant_ssim": objective.quant_ssim,
+                                "train/quant_clip_fraction": hard["quant_clip_fraction"].mean()})
+                scale, beta = hard["quant_offsets"].abs().mean(dim=(0, 1)).unbind()
+                metrics.update({"train/quant_offset_abs_raw_scale": scale, "train/quant_offset_abs_beta": beta})
+        head_keys = {}
+        for label, prefix, rgb_losses, similarities, weight in branches:
+            head_keys[label] = []
+            for i, (row, rgb, ssim) in enumerate(zip(paths[label]["confidence_stages"], rgb_losses, similarities)):
+                keys = (f"loss/{prefix}rgb_{i}", f"train/{prefix}psnr_{i}",
+                        f"train/{prefix}ssim_{i}", f"train/{prefix}usage_{i}")
+                usage = row.new_count.float().mean() / row.candidate_count
+                metrics.update(zip(keys, (rgb if label == "soft" else weight * rgb,
+                                          compute_psnr(row.image, image).mean(), ssim, usage)))
+                metrics[f"train/{prefix}conf_mean_{i}"] = row.confidence.mean()
+                head_keys[label].append(keys)
+        for name, value in metrics.items():
+            self.log(name + "_epoch", value, on_step=False, on_epoch=True, sync_dist=True,
+                     batch_size=int(image.shape[0]), prog_bar=False)
+        step = int(self.global_step) + 1
+        accum = self.training_config.get("accumulate_grad_batches", 1)
+        should_log = step == (self._resume_step or 0) + 1 or step % self.log_every == 0
+        if not should_log or (batch_idx + 1) % accum:
+            return
+        packed = torch.stack([value.detach().double() for value in metrics.values()])
+        if dist.is_initialized():
+            dist.all_reduce(packed)
+            packed /= dist.get_world_size()
+        for name, value in zip(metrics, packed):
+            self.log(name + "_step", value, on_step=True, on_epoch=False,
+                     sync_dist=False, batch_size=int(image.shape[0]), prog_bar=False)
+        if not self.trainer.is_global_zero:
+            return
+        values = dict(zip(metrics, packed.cpu().tolist()))
+        epoch = int(self.current_epoch)
+        stage = {"quantization_mode": self._quantization_mode(step - 1)} if self._shared_only_steps else {}
+        self._record("training_metrics", {"logging_schema_version": 2, "global_step": step,
+                     "source_step": clock + 1, "epoch": epoch, "logged_before_backward": True, **stage, **values})
+        end_step = self.training_config["end_step"]
+        eta = self._training_eta(step - 1, end_step)  # This update has not reached backward yet.
+        header = f"[Train] epoch={epoch + 1} step={step}/{end_step} eta={eta}"
+        for label, groups in head_keys.items():
+            if label == "soft":
+                detail = "total=" + _three_sig(values["loss/total"])
+            else:
+                detail = "tau=" + _three_sig(values["train/tau"])
+            heads = []
+            for i, (loss, psnr, ssim, usage) in enumerate(groups, 1):
+                fields = [_three_sig(values[key]) for key in (loss, psnr, ssim)]
+                fields.append(_three_sig(100 * values[usage]) + "%")
+                heads.append(f"H{i}=" + "/".join(fields))
+            print(f"{header} {label} {detail} " + " ".join(heads), flush=True)
+        if self.quantized_hard:
+            q = "/".join(_three_sig(values[key]) for key in
+                         ("loss/quant_rgb", "loss/quant_parameters", "train/quant_psnr", "train/quant_ssim"))
+            detail = f"clip={_three_sig(100 * values['train/quant_clip_fraction'])}%"
+            scale = _three_sig(values["train/quant_offset_abs_raw_scale"])
+            beta = _three_sig(values["train/quant_offset_abs_beta"])
+            detail += f" offset_abs(raw_scale/beta)={scale}/{beta}"
+            mode = self._quantization_mode(step - 1)
+            print(f"{header} quant[{mode}] RGB-loss/param-loss/PSNR/SSIM={q} {detail}", flush=True)
+
     def on_train_epoch_start(self):
+        if self._shared_only_steps is not None:
+            from train.quantization.checkpoint import shared_range_sha256
+            step = int(self.global_step)
+            mode = self._quantization_mode(step)
+            if mode == "offset_only" and (self._shared_lock_sha256 is None or
+                    shared_range_sha256(self.model.state_dict()) != self._shared_lock_sha256):
+                raise RuntimeError("Offset epoch does not retain the locked epoch-one shared range")
+            self._record("startup", {"event": "quantization_stage", "global_step": step,
+                         "epoch": int(self.current_epoch), "quantization_mode": mode,
+                         "shared_lock_sha256": self._shared_lock_sha256}, all_ranks=True)
         if self._resume_rng is not None:
             self.trainer.train_dataloader.generator.set_state(self._resume_rng["train_generator"].cpu())
             self._validation_loader().generator.set_state(self._resume_rng["val_generator"].cpu())
@@ -201,44 +404,58 @@ class AIRNetLightningModule(pl.LightningModule):
 
 
     # -------- Validation --------
-    # Purpose: Reset per-epoch validation accumulators to enable a single distributed sync at epoch end.
-    def _reset_val_accumulators(self):
-        self._validation_paths = (None, 0.1, 0.2, 0.3, 0.4, 0.5)
-        self._val_sum = torch.zeros((7, self.cur_stage + 1, 3), dtype=torch.float64, device=self.device)
-        self._val_count = torch.zeros(7, dtype=torch.int64, device=self.device)
+    def on_validation_epoch_start(self):
+        self._validation_labels = (("soft", "hard") if self.soft_hard else
+                                   ("soft", "hard_0.1", "hard_0.2", "hard_0.3", "hard_0.4", "hard_0.5",
+                                    "color_only_same_gaussians"))
+        paths = len(self._validation_labels)
+        self._val_sum = torch.zeros((paths, self.cur_stage + 1, 3), device=self.device, dtype=torch.float64)
+        self._val_count = torch.zeros(paths, device=self.device, dtype=torch.int64)
+        if self.quantized_hard:
+            # Validation at the first boundary still measures shared-only.
+            self._val_quantization_mode = self._quantization_mode(int(self.current_epoch) * self.total_num_steps)
+            self._val_quant = torch.zeros(6, device=self.device, dtype=torch.float64)
 
-
-    # Purpose: Ensure accumulators are initialized before validation batches run.
-    def on_validation_epoch_start(self) -> None:
-        """Initialize validation accumulators for a single all_reduce in epoch end."""
-        self._reset_val_accumulators()
+    def _accumulate_validation(self, image, path_index, outputs, *, color_only=False):
+        self._val_count[path_index] += image.shape[0]
+        for i, row in enumerate(outputs["confidence_stages"]):
+            render = row.unweighted_image if color_only else row.image
+            self._val_sum[path_index, i, 0] += compute_psnr(render, image).double().sum()
+            self._val_sum[path_index, i, 1] += row.cumulative_count.double().sum()
+            self._val_sum[path_index, i, 2] += row.confidence.flatten(1).double().mean(1).sum()
 
     def validation_step(self, batch, batch_idx):
         image = batch["image"].to(self.device)
-        for path_index, threshold in enumerate(self._validation_paths):
-            stages = self.model(image, stage=self.cur_stage, threshold=threshold)["confidence_stages"]
-            self._val_count[path_index] += image.shape[0]
-            for index, row in enumerate(stages):
-                self._val_sum[path_index, index, 0] += compute_psnr(row.image, image).double().sum()
-                self._val_sum[path_index, index, 1] += row.cumulative_count.double().sum()
-                self._val_sum[path_index, index, 2] += row.confidence.flatten(1).double().mean(1).sum()
-                if threshold is None:
-                    self._val_sum[6, index, 0] += compute_psnr(row.unweighted_image, image).double().sum()
-                    self._val_sum[6, index, 1:] = self._val_sum[0, index, 1:]
-            if threshold is None:
-                self._val_count[6] += image.shape[0]
-
-
+        soft = self.model(image, self.cur_stage, render_unweighted=not self.soft_hard)
+        self._accumulate_validation(image, 0, soft)
+        if self.soft_hard:
+            hard = self.model.forward_hard(image, self.cur_stage, self._selection(0, evaluation=True),
+                                           measure_parameter_bits=self.quantized_hard,
+                                           quantization_mode=self._val_quantization_mode if self.quantized_hard else "joint")
+            self._accumulate_validation(image, 1, hard)
+            if self.quantized_hard:
+                self._val_quant[0] += compute_psnr(hard["quant_image"], image).double().sum()
+                self._val_quant[1] += hard["gaussian_num"].double().sum()
+                self._val_quant[2] += hard["quant_bpp"].double().sum()
+                self._val_quant[3] += hard["quant_clip_fraction"].double().mean(1).sum()
+                self._val_quant[4:] += hard["quant_offsets"].abs().double().mean(dim=1).sum(dim=0)
+        else:
+            # Preserve the master Soft-only validation views, not an adaptation sweep.
+            self._accumulate_validation(image, 6, soft, color_only=True)
+            for i, tau in enumerate((0.1, 0.2, 0.3, 0.4, 0.5), 1):
+                self._accumulate_validation(image, i, self.model(image, self.cur_stage, threshold=tau))
 
     def on_validation_epoch_end(self):
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(self._val_sum, op=dist.ReduceOp.SUM)
             dist.all_reduce(self._val_count, op=dist.ReduceOp.SUM)
+            if self.quantized_hard:
+                dist.all_reduce(self._val_quant, op=dist.ReduceOp.SUM)
         expected = int(self.config["valid_data"]["max_valid_num"])
         if not self.trainer.sanity_checking and not torch.all(self._val_count == expected):
             raise RuntimeError("Validation must visit every frozen image once on each path")
         means = self._val_sum / self._val_count.clamp_min(1).view(-1, 1, 1)
-        for path_index, label in enumerate(("soft", "hard_0.1", "hard_0.2", "hard_0.3", "hard_0.4", "hard_0.5", "color_only_same_gaussians")):
+        for path_index, label in enumerate(self._validation_labels):
             for index in range(self.cur_stage + 1):
                 for field, value in zip(("psnr", "points", "confidence"), means[path_index, index]):
                     self.log(f"val/{label}/{field}_{index}", value, on_step=False, on_epoch=True,
@@ -246,10 +463,39 @@ class AIRNetLightningModule(pl.LightningModule):
                 if path_index == 0:
                     self.log(f"val/psnr_{index}", means[0, index, 0], on_step=False, on_epoch=True,
                              sync_dist=True, reduce_fx="mean", prog_bar=False)
-        self.print("[Validation] " + ", ".join(f"PSNR{i + 1}={float(value):.6f}" for i, value in enumerate(means[0, :, 0])))
-
-
-
+        quant_values = None
+        quant_keys = ("psnr", "points", "parameter_bpp", "clip_fraction", "offset_abs_raw_scale", "offset_abs_beta")
+        if self.quantized_hard:
+            quant_values = self._val_quant / self._val_count[1].clamp(min=1)
+            for key, value in zip(quant_keys, quant_values):
+                self.log("val/quantized/" + key, value, on_step=False, on_epoch=True, sync_dist=False)
+        if not self.trainer.sanity_checking:
+            self._last_validated_step = int(self.global_step)
+            if self.trainer.is_global_zero:
+                paths = {label: dict(zip(("psnr", "points", "confidence"), means[i].T.cpu().tolist()))
+                         for i, label in enumerate(self._validation_labels)}
+                epoch = int(self.current_epoch)
+                if quant_values is not None:
+                    paths["quantized"] = dict(zip(quant_keys, quant_values.cpu().tolist()),
+                                              bitrate_scope="parameter ANS payload + estimated tables only",
+                                               mode=self._val_quantization_mode)
+                self._record("validation_metrics", {"global_step": self._last_validated_step, "epoch": epoch,
+                             "count": expected, "patch_size": self.model.patch_size,
+                             "paths": paths})
+                header = f"[Val] epoch={epoch + 1} step={self._last_validated_step}"
+                for label in (("soft", "hard") if self.soft_hard else ("soft",)):
+                    values = paths[label]
+                    heads = [f"H{i}={_three_sig(psnr)}/{_three_sig(points)}"
+                             for i, (psnr, points) in enumerate(zip(values["psnr"], values["points"]), 1)]
+                    print(f"{header} {label} PSNR/points " + " ".join(heads), flush=True)
+                if quant_values is not None:
+                    values = paths["quantized"]
+                    scores = "/".join(_three_sig(values[key]) for key in quant_keys[:3])
+                    detail = f"clip={_three_sig(100 * values['clip_fraction'])}%"
+                    scale = _three_sig(values["offset_abs_raw_scale"])
+                    beta = _three_sig(values["offset_abs_beta"])
+                    detail += f" offset_abs(raw_scale/beta)={scale}/{beta}"
+                    print(f"{header} quant[{self._val_quantization_mode}] PSNR/points/parameter-bpp={scores} {detail}", flush=True)
 
     # -------- Visualization helpers --------
     def prepare_vis_batches(self, data_config: Dict[str, Any], batch_size_forward: int) -> None:
@@ -306,14 +552,6 @@ class AIRNetLightningModule(pl.LightningModule):
                 # Per-image metrics for each stage (no batch mean; keep [B])
                 psnr_per_stage: List[torch.Tensor] = [compute_psnr(imgs[s], image) for s in range(num_stages)]
 
-                quant_image: Optional[torch.Tensor] = out.get("quant_image", None)
-                quant_loss: Optional[torch.Tensor] = out.get("quant_loss", None)
-                quant_img: Optional[torch.Tensor] = None
-                psnr_q: Optional[torch.Tensor] = None
-                if quant_image is not None:
-                    quant_img = quant_image.clamp(0, 1)
-                    psnr_q = compute_psnr(quant_img, image)
-
                 # Scalar tensors for global stats
                 gaussians_num = out["gaussian_num"].detach().cpu().numpy()
                 router_usage = out["router_usage"].detach().cpu().numpy()
@@ -324,19 +562,11 @@ class AIRNetLightningModule(pl.LightningModule):
                 # Convert tensors to numpy for saving
                 image_np = image.clamp(0, 1).detach().cpu().numpy()                # [B,3,H,W]
                 imgs_np: List[np.ndarray] = [img.detach().cpu().numpy() for img in imgs]
-                quant_np: Optional[np.ndarray] = None
-                if quant_img is not None:
-                    quant_np = quant_img.detach().cpu().numpy()
-
                 # Error maps per stage: [B,1,H,W] -> numpy
                 error_maps_np: List[np.ndarray] = [
                     (imgs[s] - image).pow(2).mean(dim=1, keepdim=True).detach().cpu().numpy()
                     for s in range(num_stages)
                 ]
-                quant_error_np: Optional[np.ndarray] = None
-                if quant_img is not None:
-                    quant_error_np = (quant_img - image).pow(2).mean(dim=1, keepdim=True).detach().cpu().numpy()
-
                 # Patch-level MSE/SSIM error maps from model outputs (if available)
                 mse_error_maps_np: List[Optional[np.ndarray]] = []
                 ssim_error_maps_np: List[Optional[np.ndarray]] = []
@@ -366,19 +596,6 @@ class AIRNetLightningModule(pl.LightningModule):
                     }
                     for s in range(num_stages):
                         info_dict[f"psnr_{s}"] = float(psnr_per_stage[s][i])
-                    if psnr_q is not None:
-                        info_dict["psnr_q"] = float(psnr_q[i])
-                    if quant_loss is not None:
-                        try:
-                            if quant_loss.numel() == 1:
-                                info_dict["vq"] = float(quant_loss.detach().cpu().item())
-                            elif quant_loss.shape[0] == image.shape[0]:
-                                info_dict["vq"] = float(quant_loss[i].detach().cpu().item())
-                            else:
-                                info_dict["vq"] = float(quant_loss.mean().detach().cpu().item())
-                        except Exception:
-                            pass
-
                     # Save info.json
                     with open(sub.joinpath("info.json"), "w") as f:
                         json.dump(info_dict, f, indent=4)
@@ -413,17 +630,6 @@ class AIRNetLightningModule(pl.LightningModule):
                             ssim_uint8 = (ssim_norm * 255).astype(np.uint8)
                             ssim_color = cv2.applyColorMap(ssim_uint8, cv2.COLORMAP_JET)
                             cv2.imwrite(str(sub.joinpath(f"ssim_error_stage_{s+1}.png")), ssim_color)
-
-                    # Save quantization render/error if available
-                    if quant_np is not None:
-                        quant_np_i = (quant_np[i].transpose(1, 2, 0) * 255).astype(np.uint8)
-                        cv2.imwrite(str(sub.joinpath("render_quant.jpg")), cv2.cvtColor(quant_np_i, cv2.COLOR_RGB2BGR))
-                        if quant_error_np is not None:
-                            qerr_i = quant_error_np[i][0]
-                            qerr_norm = (qerr_i - qerr_i.min()) / (qerr_i.max() - qerr_i.min() + 1e-8)
-                            qerr_uint8 = (qerr_norm * 255).astype(np.uint8)
-                            qerr_color = cv2.applyColorMap(qerr_uint8, cv2.COLORMAP_JET)
-                            cv2.imwrite(str(sub.joinpath("error_quant.png")), qerr_color)
 
                     # Overlay last-stage points if available
                     if xys_list is not None:
@@ -461,6 +667,24 @@ class AIRNetLightningModule(pl.LightningModule):
         identity = self._checkpoint_identity()
         if identity != self._identity:
             raise RuntimeError("Production sources, native installation or recipe changed during training")
+        if self._last_validated_step != int(checkpoint["global_step"]):
+            raise RuntimeError("Full checkpoint requires a completed frozen validation boundary")
+        checkpoint["training_run"] = {"initialization": self._initialization_proof,
+                                      "validation_origin": "current_run",
+                                      "last_validated_step": self._last_validated_step,
+                                      "validation_count": int(self.config["valid_data"]["max_valid_num"])}
+        if self.quantized_hard:
+            if self._quantization_calibration_proof is None:
+                raise RuntimeError("Full quantized checkpoint requires verified calibration provenance")
+            checkpoint["training_run"]["quantization_calibration"] = self._quantization_calibration_proof
+            if self._shared_only_steps is not None:
+                from train.quantization.checkpoint import staged_quantization_state
+                state = staged_quantization_state(checkpoint, self)
+                if (int(checkpoint["global_step"]) > self._shared_only_steps
+                        and state["shared_lock_sha256"] != self._shared_lock_sha256):
+                    raise RuntimeError("Offset training changed the locked shared range")
+                self._shared_lock_sha256 = state["shared_lock_sha256"]
+                checkpoint["training_run"]["quantization_stage"] = state
         checkpoint["production_version"] = VERSION
         checkpoint["training_identity"] = identity
         checkpoint["model_config"] = self.config["model"]
@@ -478,7 +702,7 @@ class AIRNetLightningModule(pl.LightningModule):
         step = checkpoint.get("global_step")
         stage = checkpoint.get("active_stage")
         states = checkpoint.get("rank_rng")
-        expected_stage = sum(step > boundary for boundary in self.stage_starts[1:]) if type(step) is int else -1
+        expected_stage = self._expected_stage(step) if type(step) is int else -1
         if (type(step) is not int or step <= 0 or self.total_num_steps <= 0
                 or step % self.total_num_steps or type(stage) is not int or stage != expected_stage
                 or not isinstance(states, list) or len(states) != int(self.trainer.world_size)
@@ -492,6 +716,42 @@ class AIRNetLightningModule(pl.LightningModule):
                 or len(checkpoint.get("lr_schedulers", [])) != 1 or not checkpoint.get("loops")):
             raise RuntimeError("Incomplete native epoch/optimizer/scheduler/RNG checkpoint")
         optimizer = checkpoint["optimizer_states"][0]
+        meta = checkpoint.get("training_run", {})
+        proof = meta.get("initialization")
+        scheduler = checkpoint["lr_schedulers"][0]
+        epochs = step // self.total_num_steps
+        parent_view = checkpoint is getattr(self, "_verified_phase2_view", None)
+        validation_origin = "parent_original_manifest" if parent_view else "current_run"
+        if (step < self.training_config.get("start_step", 0) or step > self.training_config["end_step"]
+                or checkpoint["epoch"] != epochs - 1 or meta.get("last_validated_step") != step
+                or meta.get("validation_origin") != validation_origin
+                or meta.get("validation_count") != int(self.config["valid_data"]["max_valid_num"])
+                or not optimizer.get("state")
+                or [g["lr"] for g in optimizer["param_groups"]] != scheduler.get("_last_lr")
+                or scheduler.get("last_epoch") != epochs
+                or checkpoint["loops"]["fit_loop"]["epoch_progress"]["current"]["processed"] != epochs):
+            raise RuntimeError("Incomplete validation, optimizer, scheduler or epoch boundary")
+        initialization = self.config.get("initialization", {})
+        if self.quantized_hard:
+            from train.quantization.checkpoint import validate_quantized_resume
+            validate_quantized_resume(checkpoint, initialization, self)
+        elif initialization.get("mode", "none") == "nn_only":
+            if (not isinstance(proof, dict) or proof.get("checkpoint_sha256") != initialization["sha256"]
+                    or proof.get("policy") != initialization["policy"]
+                    or proof.get("original_full_state_validated") is not True
+                    or proof.get("optimizer_scheduler_loops_rng_restored") is not False):
+                raise RuntimeError("Checkpoint NN-only ancestry differs from this experiment")
+        elif initialization.get("mode") == "full_state_fork":
+            if (not isinstance(proof, dict) or proof.get("checkpoint_sha256") != initialization["sha256"]
+                    or proof.get("parent_global_step") != self.training_config["start_step"]
+                    or proof.get("optimizer_scheduler_loops_payload_preserved") is not True
+                    or proof.get("rng_source_ranks") != list(range(int(self.trainer.world_size)))):
+                raise RuntimeError("Checkpoint does not retain the original Phase 2 optimizer/loops/RNG ancestry")
+        elif proof is not None:
+            raise RuntimeError("Checkpoint contains unexpected external ancestry")
+        self._verified_phase2_view = None
+        self._initialization_proof = proof
+        self._last_validated_step = step
         self._resume_observation = (len(optimizer["state"]),
                                     [group["lr"] for group in optimizer["param_groups"]])
         self._identity = identity

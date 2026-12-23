@@ -1,0 +1,26 @@
+{
+  "extends": "phase1_ps7_pretrain.json",
+  "model": {
+    "init_pretrained": false
+  },
+  "initialization": {
+    "mode": "full_state_fork",
+    "parent_step": 110000
+  },
+  "training": {
+    "mode": "soft_hard",
+    "stage_policy": "all",
+    "start_step": 110000,
+    "end_step": 140000,
+    "batch_size": 3,
+    "hard_weight": 1.0,
+    "selection": {
+      "kind": "confidence",
+      "sample": {
+        "lower": 0.0,
+        "upper": 0.5
+      },
+      "eval_threshold": 0.5
+    }
+  }
+}

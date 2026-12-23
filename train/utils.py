@@ -1,30 +1,15 @@
 import fnmatch
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, IO, List, Union
+from typing import Any, Callable, Dict, List
 
-import cv2
-import numpy as np
 import sympy
 import torch
 import torch.nn as nn
 
+from train.image_io import read_image
+
 os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
-
-
-def read_image(path: Union[str, os.PathLike, IO]) -> np.ndarray:
-    """
-    Read an image and return a uint8 RGB array of shape (H, W, 3).
-    """
-    if isinstance(path, (str, os.PathLike)):
-        data = Path(path).read_bytes()
-    else:
-        data = path.read()
-    image = cv2.cvtColor(
-        cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR),
-        cv2.COLOR_BGR2RGB,
-    )
-    return image
 
 
 def get_image_files(

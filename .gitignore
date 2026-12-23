@@ -425,3 +425,10 @@ FodyWeavers.xsd
 # Checkpoint artifacts
 /checkpoints
 *__pycache__*
+
+# Independent baseline checkouts, Conda environments and installation caches
+/baselines/
+/.conda-envs/
+/.conda-pkgs/
+/.baseline-cache/
+/.baseline-tmp/

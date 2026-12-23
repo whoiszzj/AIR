@@ -1,0 +1,12 @@
+{
+  "extends": "common.json",
+  "model": {
+    "init_pretrained": true
+  },
+  "training": {
+    "mode": "soft",
+    "stage_policy": "progressive",
+    "end_step": 120000,
+    "batch_size": 5
+  }
+}

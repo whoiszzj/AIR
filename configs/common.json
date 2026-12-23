@@ -81,16 +81,16 @@
           "bilinear"
         ]
       },
-      "patch_embedding": {
+      "scaffold": {
         "in_dim": 32,
         "out_dim": 64,
         "patch_size": 7
       }
     },
     "router_config": {
-      "initial_confidence": 0.9,
       "window": 4,
-      "heads": 4
+      "heads": 4,
+      "initial_confidence": 0.9
     }
   },
   "train_data": {
@@ -118,15 +118,8 @@
       ".JPEG",
       ".WEBP"
     ],
-    "datasets": [
-      {
-        "name": "ImageNet",
-        "path": "/home/zzj/Data/ImageNet/train",
-        "weight": 1.0,
-        "label_type": "normal"
-      }
-    ],
-    "num_workers": 8
+    "num_workers": 8,
+    "require_readable_index": true
   },
   "valid_data": {
     "max_valid_num": 10000,
@@ -148,15 +141,8 @@
       ".JPEG",
       ".WEBP"
     ],
-    "datasets": [
-      {
-        "name": "DIV2KX2",
-        "path": "/home/zzj/Data/ImageNet/val",
-        "weight": 1.0,
-        "label_type": "normal"
-      }
-    ],
-    "num_workers": 0
+    "num_workers": 0,
+    "require_readable_index": true
   },
   "optimizer": {
     "type": "AdamW",
@@ -225,5 +211,21 @@
       0,
       2000
     ]
+  },
+  "training": {
+    "steps_per_epoch": 10000,
+    "accumulate_grad_batches": 1,
+    "num_nodes": 2,
+    "devices": 2,
+    "precision": "32-true",
+    "seed": 114514,
+    "gradient_checkpointing": true,
+    "log_every": 20,
+    "vis_every": 0,
+    "tensorboard": true,
+    "loss_step_offset": 0
+  },
+  "initialization": {
+    "mode": "none"
   }
 }

@@ -88,24 +88,21 @@ def _save_outputs(
     error_maps_color: np.ndarray,
     mse_error_maps_color: Optional[np.ndarray],
     ssim_error_maps_color: Optional[np.ndarray],
-    quant_image_np: Optional[np.ndarray],
     xys: Optional[torch.Tensor],
     info: Dict[str, Any],
+    quantized_np: Optional[np.ndarray] = None,
 ) -> None:
     """Save images, error visualizations and metrics to disk following training layout."""
     save_dir.mkdir(parents=True, exist_ok=True)
     _write_json(save_dir.joinpath("info.json"), info)
 
     cv2.imwrite(str(save_dir.joinpath("image.jpg")), cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR))
+    if quantized_np is not None:
+        cv2.imwrite(str(save_dir / "render_quantized.png"), cv2.cvtColor(quantized_np, cv2.COLOR_RGB2BGR))
     for idx, img_np in enumerate(stage_images_np):
         cv2.imwrite(
             str(save_dir.joinpath(f"render_stage_{idx + 1}.jpg")),
             cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR),
-        )
-    if quant_image_np is not None:
-        cv2.imwrite(
-            str(save_dir.joinpath("render_quant.jpg")),
-            cv2.cvtColor(quant_image_np, cv2.COLOR_RGB2BGR),
         )
     for idx, err_np in enumerate(error_maps_color):
         cv2.imwrite(str(save_dir.joinpath(f"error_stage_{idx + 1}.png")), err_np)

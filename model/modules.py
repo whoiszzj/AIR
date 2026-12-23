@@ -134,7 +134,7 @@ class DINOv3Encoder(nn.Module):
 
         return {_strip_known_prefixes(k): v for k, v in state_dict.items()}
 
-    # Initialize backbone weights from the local DINOv3 checkpoint shipped in this repository.
+    # Initialize backbone weights from the local DINOv3 checkpoint.
     def init_weights(self):
         ckpt_path = Path(__file__).resolve().parents[1] / "checkpoints" / "dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth"
         checkpoint_obj = torch.load(ckpt_path, map_location="cpu")
@@ -463,6 +463,7 @@ class PatchPrediction:
     logits: Tensor     # [B, pH, pW], FP32
     attributes: Tensor  # [B, pH, pW, 6], raw scale/rotation/RGB
     centers: Tensor    # [B, pH, pW, 2], anchor centers in original pixels
+    cls_token: Tensor | None = None  # [B, dim], input to the optional image-conditioned codec
 
 
 class PatchConfidenceRouter(nn.Module):
@@ -487,7 +488,7 @@ class PatchConfidenceRouter(nn.Module):
             math.log(self.initial_confidence / (1 - self.initial_confidence))
         )
 
-    def forward(self, features: Tensor, centers: Tensor) -> PatchPrediction:
+    def forward(self, features: Tensor, centers: Tensor, *, cls_token: Tensor | None = None) -> PatchPrediction:
         if centers.shape != features.shape[:-1] + (2,):
             raise ValueError("patch anchors must match the feature grid")
         context = self.attention(features)
@@ -495,4 +496,4 @@ class PatchConfidenceRouter(nn.Module):
         offset_xy = routing[..., :2].tanh()
         logits = routing[..., 2]
         attributes = self.attributes(torch.cat((context, offset_xy.to(context.dtype)), dim=-1))
-        return PatchPrediction(offset_xy, logits, attributes, centers)
+        return PatchPrediction(offset_xy, logits, attributes, centers, cls_token)
