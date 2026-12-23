@@ -88,7 +88,6 @@ def run(args, config):
     import pytorch_lightning as pl
     from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
     from pytorch_lightning.loggers import TensorBoardLogger
-    from pytorch_lightning.plugins.environments import SLURMEnvironment
     from pytorch_lightning.strategies import DDPStrategy
     from train.checkpoint import FullCheckpointIO, Phase2CheckpointIO, initialize_model, training_identity, verify_frozen_sources
     from train.dataloader import build_train_dataloader, build_valid_dataloader
@@ -100,11 +99,8 @@ def run(args, config):
         verify_frozen_sources(ROOT, seal)
     training_identity(config)
     if not torch.cuda.is_available():
-        raise RuntimeError("Formal training requires the configured GPU allocation")
+        raise RuntimeError("AIR training requires a CUDA GPU")
     world = t["num_nodes"] * t["devices"]
-    slurm = os.environ.get("SLURM_JOB_ID")
-    if slurm is not None and (not slurm.isdigit() or int(os.environ["SLURM_NTASKS"]) != world):
-        raise RuntimeError("SLURM allocation and effective topology differ")
 
     workspace = Path(args.workspace).resolve()
     workspace.mkdir(parents=True, exist_ok=True)
@@ -161,8 +157,6 @@ def run(args, config):
         plugins = [Phase2CheckpointIO(workspace, module)]
     else:
         plugins = [FullCheckpointIO(workspace)]
-    if slurm is not None:
-        plugins.append(SLURMEnvironment(auto_requeue=False))
     strategy = DDPStrategy(find_unused_parameters=True, gradient_as_bucket_view=False) if world > 1 else "auto"
     trainer = pl.Trainer(default_root_dir=str(workspace),
                          max_epochs=t["end_step"] // t["steps_per_epoch"], max_steps=-1,

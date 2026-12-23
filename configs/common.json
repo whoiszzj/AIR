@@ -215,8 +215,8 @@
   "training": {
     "steps_per_epoch": 10000,
     "accumulate_grad_batches": 1,
-    "num_nodes": 2,
-    "devices": 2,
+    "num_nodes": 1,
+    "devices": 4,
     "precision": "32-true",
     "seed": 114514,
     "gradient_checkpointing": true,

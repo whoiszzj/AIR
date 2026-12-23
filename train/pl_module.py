@@ -108,14 +108,13 @@ class AIRNetLightningModule(pl.LightningModule):
         import time
         if not all_ranks and not self.trainer.is_global_zero:
             return
-        job = os.environ.get("SLURM_JOB_ID", "local")
         if all_ranks:
-            path = Path(self.workspace) / "attempts" / f"job_{job}" / f"{name}_rank_{self.global_rank}.jsonl"
+            path = Path(self.workspace) / "attempts" / "job_local" / f"{name}_rank_{self.global_rank}.jsonl"
         else:
             path = Path(self.workspace) / f"{name}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as stream:
-            stream.write(json.dumps({"time": time.time(), "job_id": job,
+            stream.write(json.dumps({"time": time.time(), "job_id": "local",
                                      "rank": int(self.global_rank), **payload}, allow_nan=False) + "\n")
 
     def _expected_stage(self, step):

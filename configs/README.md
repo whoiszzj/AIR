@@ -1,6 +1,6 @@
 # Training AIR on local images
 
-Run the commands from the repository root after [installing AIR](../README.md#installation). Each phase inherits the architecture, image transforms and runtime settings in [common.json](common.json). The commands below use one node with four GPUs. The JSON defaults match the paper's two nodes with two GPUs each. To use one GPU, set `--devices 1` in the shared arguments and reduce the per-device batch size as needed.
+Run [train.sh](../train.sh) from the repository root after [installing AIR](../README.md#installation). Each phase inherits the architecture, image transforms and runtime settings in [common.json](common.json). The default configuration uses four GPUs on one machine. To use one GPU, set `--devices 1` in the shared arguments and reduce the per-device batch size as needed.
 
 ## Prepare the inputs
 
@@ -26,7 +26,7 @@ For a smaller dataset, adjust these settings before starting Phase 1.
 These Bash examples use a separate workspace per phase. To inspect any recipe without reading images, loading weights or starting training, use `bash train.sh --config configs/phase2_ps7_soft_hard.json --describe`.
 
 ```bash
-COMMON=(--data workspace/index --num-nodes 1 --devices 4)
+COMMON=(--data workspace/index --devices 4)
 
 # Phase 1. Stop at the paper's 110k checkpoint (11 epochs of 10k updates).
 bash train.sh "${COMMON[@]}" --config configs/phase1_ps7_pretrain.json \
@@ -51,8 +51,6 @@ For PS7 quantization, branch directly from the Phase 2 checkpoint.
 bash train.sh "${COMMON[@]}" --config configs/phase4_ps7_quantize.json \
   --workspace workspace/quant_ps7 --init-from workspace/phase2/checkpoints/step_00140000.ckpt
 ```
-
-For Slurm, [train_slurm.sh](../train_slurm.sh) reads `CONFIG` and `RUN_ROOT`, accepts `AIRNET_PYTHON` and `RESUME_CHECKPOINT`, and forwards additional CLI arguments. Match the allocation to the training topology. Override the template partition and comment at submission with your site's settings. Set the Slurm account separately if required.
 
 ## What changes between phases
 
