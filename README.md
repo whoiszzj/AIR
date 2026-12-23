@@ -1,6 +1,6 @@
 # AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting
 
-[Paper](https://arxiv.org/abs/2605.20820) · [Inference](#inference) · [Training](#training) · [Training recipes](configs/README.md) · [License](LICENSE)
+[Paper](https://arxiv.org/abs/2605.20820) · [Installation](#installation) · [Inference](#inference) · [Training](#training) · [Training recipes](configs/README.md) · [Project layout](#project-layout) · [License](LICENSE)
 
 **Zhaojie Zeng, Yuesong Wang, Yawei Luo, Tao Guan**
 
@@ -98,6 +98,67 @@ bash train.sh --config configs/phase3_ps5_adapt.json --describe
 | 4 | [PS7 quantization](configs/phase4_ps7_quantize.json) | Alternative starting from Phase 2 at 140k | 30k joint updates |
 
 The paper uses ImageNet and four A100 GPUs. Local runs build their own image indices, validation manifest and checkpoint history. Keep each phase in its own workspace. Use `--init-from` to start the next phase and `--resume` to continue an interrupted phase.
+
+## Project layout
+
+Start with [infer.sh](infer.sh) to reconstruct images or [train.sh](train.sh) to train a model. To see how AIR predicts and renders Gaussians, open [model/airnet.py](model/airnet.py).
+
+```text
+AIR/
+├── infer.sh                    Run inference on an image or a folder
+├── train.sh                    Launch a training phase
+├── download_checkpoints.py     Download weights from a Google Drive folder
+├── requirements-build.txt      PyTorch and tools needed to build the extensions
+├── requirements.txt            Python packages and local CUDA extensions
+├── configs/                    Training settings and instructions
+│   ├── README.md               Prepare data, run each phase and resume training
+│   ├── common.json             Settings shared by all phases
+│   └── phase*.json             Settings for pretraining, fine-tuning and quantization
+├── model/                      AIR network and rendering code
+│   ├── airnet.py               Run the four stages and combine their Gaussians
+│   ├── gaussian_head.py        Predict Gaussian attributes and confidence
+│   ├── modules.py              Shared layers for image features and patches
+│   ├── quantize.py             Quantize Gaussian attributes and estimate bit usage
+│   ├── utils.py                Convert coordinates and render Gaussians
+│   ├── dinov3/                 Image encoder used in the paper
+│   └── convnext_unet/          Alternative ConvNeXt encoder and U-Net decoder
+├── train/                      Training and validation code
+│   ├── train_airnet_pl.py      Parse training options and start the trainer
+│   ├── configuration.py        Merge and check training settings
+│   ├── readable_index.py       Build and verify lists of readable images
+│   ├── image_io.py             Decode images into RGB
+│   ├── dataloader.py           Augment images and group them into batches
+│   ├── pl_module.py            Run training and validation steps
+│   ├── losses.py               Compute reconstruction and confidence losses
+│   ├── checkpoint.py           Save, verify and restore training state
+│   ├── quantization/           Quantization settings and training state
+│   │   ├── calibration.py      Estimate ranges from training images
+│   │   └── checkpoint.py       Verify quantizer state when resuming training
+│   └── utils.py                Set up optimizers and learning rate schedules
+├── test/                       Inference and evaluation code
+│   ├── infer.py                Parse inference options and load the model
+│   ├── pipeline.py             Reconstruct and evaluate each image
+│   ├── io_utils.py             Locate checkpoints and read input images
+│   ├── metrics.py              Compute quality scores and summarize results
+│   ├── visualization.py        Save renders, error maps and Gaussian density maps
+│   └── format.py               Format results as JSON
+├── submodules/                 Bundled CUDA extensions
+│   ├── gsplat/                 Render 2D Gaussians
+│   └── fused-ssim/             Compute structural similarity for the training loss
+├── data/                       Sample inputs for inference
+│   ├── 0844x2.png              Single-image example
+│   └── kodak/                  Three Kodak images for the folder example
+├── assets/pipeline.png         Pipeline diagram shown in this README
+└── LICENSE                     MIT license for AIR
+```
+
+The examples also use three local folders that Git ignores.
+
+| Folder | Contents |
+| --- | --- |
+| `checkpoints/` | DINOv3 pretraining weights at the top level and AIR inference weights in `release/` |
+| `workspace/` | Image indices, training logs and full checkpoints for each phase |
+| `output/` | Reconstructed images, visualizations and evaluation results |
 
 ## Citation
 
