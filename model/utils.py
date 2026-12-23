@@ -4,8 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from gsplat import project_gaussians_2d_scale_rot, rasterize_gaussians_sum
-import numpy as np
-import matplotlib.pyplot as plt
 
 
 def wrap_module_with_gradient_checkpointing(module: nn.Module):

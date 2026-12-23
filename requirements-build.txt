@@ -1,0 +1,7 @@
+# Install before building AIR's native extensions without build isolation.
+setuptools>=42
+wheel
+ninja
+cmake>=3.13
+torch==2.10.0
+torchvision==0.25.0

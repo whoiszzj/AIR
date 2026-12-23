@@ -1,21 +1,24 @@
-torch==2.10.0
-torchvision==0.25.0
+# Install this file from the repository root after requirements-build.txt.
+-r requirements-build.txt
+
+# Model and image processing
 numpy
 opencv-python
-click
+timm
+constriction==0.4.2
+
+# Training
 pytorch-lightning==2.6.1
 tensorboard
-torchmetrics==1.9.0
-rich
 sympy
-matplotlib
-tqdm
+
+# Inference, metrics and checkpoint downloads
+click
 gdown
-timm
 pytorch-msssim==1.0.0
 lpips==0.1.4
-git+https://github.com/thomgrand/torch_kdtree.git
-jaxtyping
-constriction==0.4.2
+torch_kdtree @ git+https://github.com/thomgrand/torch_kdtree.git@86961f7def35a2d818916e343807f1867d0622c0
+
+# Bundled CUDA extensions
 ./submodules/gsplat
 ./submodules/fused-ssim

@@ -31,15 +31,14 @@ The paper measures synchronized wall-clock time on one RTX 4080 in FP32, one ima
 
 ## Installation
 
-Use Linux, an NVIDIA GPU, a CUDA toolkit with `nvcc` matching the PyTorch build, and a C++ compiler. Run the commands from the repository root. The local CUDA extensions need PyTorch during installation.
+Use Linux, an NVIDIA GPU, a CUDA toolkit with `nvcc` matching the PyTorch build, Git and a C++ compiler. Run the commands from the repository root. Install the build dependencies first so the CUDA extensions can import PyTorch and `torch_kdtree` can run CMake.
 
 ```bash
 git clone https://github.com/whoiszzj/AIR.git
 cd AIR
 conda create -n AIR python=3.12 -y
 conda activate AIR
-python -m pip install setuptools wheel ninja
-python -m pip install torch==2.10.0 torchvision==0.25.0
+python -m pip install -r requirements-build.txt
 python -m pip install --no-build-isolation -r requirements.txt
 ```
 
@@ -51,10 +50,20 @@ python -m pip install --no-build-isolation --no-deps --force-reinstall ./submodu
 
 ## Inference
 
-Use a trusted AIR checkpoint containing `model_config` and model weights. The examples use the PS5 checkpoint produced by Phase 3 below. Model weights are separate from this code checkout. DINOv3 pretraining weights alone cannot reconstruct images.
+Model weights are distributed separately from the code. Place the inference checkpoints and `SHA256SUMS` in `checkpoints/release/`. Each checkpoint contains only the AIR model weights and configuration. To continue training with `--init-from` or `--resume`, use a [full training checkpoint](configs/README.md).
+
+| Phase | Inference checkpoint | Suggested use |
+| --- | --- | --- |
+| 1 | `air_phase1_ps7_soft_110k.ckpt` | Inspect PS7 pretraining with `--soft` |
+| 2 | `air_phase2_ps7_soft_hard_140k.ckpt` | PS7 reconstruction |
+| 3 | `air_phase3_ps5_adapt_50k.ckpt` | PS5 reconstruction |
+| 4 | `air_phase4_ps5_quant_40k.ckpt` | PS5 reconstruction with quantized output |
+
+Only load checkpoints from a trusted source. Verify the download before running inference. The examples use Phase 3. If you trained it locally, set `CKPT=workspace/phase3/checkpoints/step_00050000.ckpt` instead.
 
 ```bash
-CKPT=workspace/phase3/checkpoints/step_00050000.ckpt
+(cd checkpoints/release && sha256sum --check SHA256SUMS)
+CKPT=checkpoints/release/air_phase3_ps5_adapt_50k.ckpt
 
 # Single image, all candidates retained
 bash infer.sh --checkpoint "$CKPT" --image data/0844x2.png --threshold 0
