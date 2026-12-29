@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
-CHECKPOINT="${CHECKPOINT:-workspace/phase3/checkpoints/step_00050000.ckpt}"
+CHECKPOINT="${CHECKPOINT:-checkpoints/release/air_phase3_ps5_adapt_50k.ckpt}"
 IMAGE="${IMAGE:-data/0844x2.png}"
 OUTPUT="${OUTPUT:-output}"
 CONDA_ENV="${CONDA_ENV:-AIR}"

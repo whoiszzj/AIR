@@ -1,6 +1,6 @@
 # AIR: Amortized Image Reconstruction Framework for Self-Supervised Feed-Forward 2D Gaussian Splatting
 
-[Paper](https://arxiv.org/abs/2605.20820) · [Installation](#installation) · [Inference](#inference) · [Training](#training) · [Training recipes](configs/README.md) · [Project layout](#project-layout) · [License](LICENSE)
+[Paper](https://arxiv.org/abs/2605.20820) · [Installation](#installation) · [Checkpoints](#checkpoints) · [Inference](#inference) · [Training](#training) · [Training recipes](configs/README.md) · [Project layout](#project-layout) · [License](LICENSE)
 
 **Zhaojie Zeng, Yuesong Wang, Yawei Luo, Tao Guan**
 
@@ -48,21 +48,38 @@ AIR uses the bundled [gsplat](submodules/gsplat) renderer and [fused-ssim](submo
 python -m pip install --no-build-isolation --no-deps --force-reinstall ./submodules/gsplat ./submodules/fused-ssim
 ```
 
-## Inference
+## Checkpoints
 
-Model weights are distributed separately from the code. Place the inference checkpoints and `SHA256SUMS` in `checkpoints/release/`. Each checkpoint contains only the AIR model weights and configuration. To continue training with `--init-from` or `--resume`, use a [full training checkpoint](configs/README.md).
+Download the inference weights from [Google Drive](https://drive.google.com/drive/folders/1wTZgPe7cQ9nN4S6FnEWqKK8Gihnx1IIQ?usp=drive_link). For the examples below, choose **Phase 3**. Each checkpoint is self-contained (about 1.6 GB) and includes the AIR model weights and configuration. You do not need separate DINOv3 weights for inference.
 
-| Phase | Inference checkpoint | Suggested use |
+| Phase | Download | Suggested use |
 | --- | --- | --- |
-| 1 | `air_phase1_ps7_soft_110k.ckpt` | Inspect PS7 pretraining with `--soft` |
-| 2 | `air_phase2_ps7_soft_hard_140k.ckpt` | PS7 reconstruction |
-| 3 | `air_phase3_ps5_adapt_50k.ckpt` | PS5 reconstruction |
-| 4 | `air_phase4_ps5_quant_40k.ckpt` | PS5 reconstruction with quantized output |
+| 1 | [`air_phase1_ps7_soft_110k.ckpt`](https://drive.google.com/file/d/1QIG_Kp3SDyQXeMm_Id8wlTK5SAjnfBFG/view?usp=drivesdk) | Inspect PS7 pretraining with `--soft` |
+| 2 | [`air_phase2_ps7_soft_hard_140k.ckpt`](https://drive.google.com/file/d/1tizwpUBF8fTl0vqXSxUJx0OHZ_mpRw8Q/view?usp=drivesdk) | PS7 reconstruction |
+| 3 | [`air_phase3_ps5_adapt_50k.ckpt`](https://drive.google.com/file/d/1BQEkb7Q6X_FVGbVeuH_9OaVdx22rGqb2/view?usp=drivesdk) | **PS5 reconstruction (recommended)** |
+| 4 | [`air_phase4_ps5_quant_40k.ckpt`](https://drive.google.com/file/d/1qPkesuveAjzGmO6nbeROgIFsJgyyimsn/view?usp=drivesdk) | PS5 reconstruction with quantized output |
 
-Only load checkpoints from a trusted source. Verify the download before running inference. The examples use Phase 3. If you trained it locally, set `CKPT=workspace/phase3/checkpoints/step_00050000.ckpt` instead.
+**To download one checkpoint**, click its filename above and download [`SHA256SUMS`](https://drive.google.com/file/d/1jE7VK0h-VdmUdDnEcBGW-jAyCKyFdtGt/view?usp=drivesdk). Save both files directly in `checkpoints/release/` with their original names. Create the directory if needed.
+
+**To download all four checkpoints** (about 6.3 GB) and `SHA256SUMS` into `checkpoints/release/`, run this command from the repository root.
 
 ```bash
-(cd checkpoints/release && sha256sum --check SHA256SUMS)
+python download_checkpoints.py
+```
+
+Only load checkpoints from a trusted source. Verify the files you downloaded and check that each selected filename is marked `OK`.
+
+```bash
+(cd checkpoints/release && sha256sum --check --ignore-missing SHA256SUMS)
+```
+
+The release files are for inference only. To continue training with `--init-from` or `--resume`, use a [full training checkpoint](configs/README.md).
+
+## Inference
+
+Run `bash infer.sh` to reconstruct `data/0844x2.png` with the downloaded Phase 3 checkpoint. To use a different checkpoint in the examples below, set `CKPT` to its path. If you trained Phase 3 locally, set `CKPT=workspace/phase3/checkpoints/step_00050000.ckpt`.
+
+```bash
 CKPT=checkpoints/release/air_phase3_ps5_adapt_50k.ckpt
 
 # Single image, all candidates retained

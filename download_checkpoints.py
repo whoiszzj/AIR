@@ -11,7 +11,7 @@ from pathlib import Path
 
 GOOGLE_DRIVE_FOLDER_URL = (
     "https://drive.google.com/drive/folders/"
-    "1ALBA2Mw9UchimlPNgA-m_FjT4-U364Cb?usp=sharing"
+    "1wTZgPe7cQ9nN4S6FnEWqKK8Gihnx1IIQ?usp=drive_link"
 )
 
 
@@ -27,8 +27,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(__file__).resolve().parent,
-        help="Directory where checkpoint files will be saved.",
+        default=Path(__file__).resolve().parent / "checkpoints" / "release",
+        help="Directory where checkpoint files will be saved (default: checkpoints/release).",
     )
     parser.add_argument(
         "--quiet",
